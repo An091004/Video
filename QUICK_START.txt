@@ -1,0 +1,19 @@
+DoRa Studio 2.0 — Quick start
+
+THIS ZIP IS SOURCE + BUILD TOOLS, NOT A PREBUILT WINDOWS INSTALLER.
+
+OPTION A (GitHub Actions)
+1. Upload all files including .github/workflows to your own repository.
+2. Actions > Build DoRa Studio Windows installer > Run workflow.
+3. Download DoRaStudio-Windows-x64 artifact after a successful build.
+4. Run DoRaStudio_Setup_2.0_x64.exe.
+
+OPTION B (Windows local build)
+1. Install Python 3.11 x64 and Inno Setup 6 (version 6.3+).
+2. Double-click BUILD_EXE.bat.
+3. Run release\DoRaStudio_Setup_2.0_x64.exe after successful build.
+
+USAGE
+Open DoRa Studio > paste video URL or select local file > Start.
+First run requires Internet to download AI models. No OpenAI key.
+Read README.md (Vietnamese) for details and limitations.

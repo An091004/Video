@@ -1,0 +1,76 @@
+# Build a standalone Windows x64 installer. Run from any working directory.
+[CmdletBinding()]
+param([string]$Python = '', [switch]$SkipInstaller)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$Root = $PSScriptRoot
+Set-Location $Root
+function Run([string]$Exe, [string[]]$Arguments) {
+    & $Exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Exe failed (exit $LASTEXITCODE)" }
+}
+if (-not $Python) {
+    $Python = (& py -3.11 -c 'import sys; print(sys.executable)').Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Install Python 3.11 x64 or pass -Python path.' }
+}
+$Python = (Resolve-Path $Python).Path
+$Stage = Join-Path $Root 'dist\DoRaStudio'
+$Builder = Join-Path $Root '.buildvenv'
+$Cache = Join-Path $Root '.buildcache'
+$Out = Join-Path $Root 'release'
+New-Item -ItemType Directory -Force -Path $Cache,$Out | Out-Null
+if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+New-Item -ItemType Directory -Force -Path "$Stage\app","$Stage\tools\bin" | Out-Null
+Write-Host '[1/5] Preparing isolated CPython runtime'
+Run $Python @('build/prepare_runtime.py', "$Stage\runtime")
+$Runtime = "$Stage\runtime\python.exe"
+$env:PYTHONNOUSERSITE = '1'
+$env:PYTHONUTF8 = '1'
+Remove-Item Env:PYTHONHOME,Env:PYTHONPATH -ErrorAction SilentlyContinue
+Run $Runtime @('-m','ensurepip','--upgrade')
+Run $Runtime @('-m','pip','install','--upgrade','pip','setuptools','wheel')
+Write-Host '[2/5] Installing CPU AI libraries'
+Run $Runtime @('-m','pip','install','torch==2.6.0','torchaudio==2.6.0','--index-url','https://download.pytorch.org/whl/cpu')
+Run $Runtime @('-m','pip','install','-r',"$Root\requirements.txt")
+Run $Runtime @('-m','pip','check')
+Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,piper,demucs,yt_dlp; print(torch.__version__)')
+# Record resolved dependencies for debugging/attribution.
+& $Runtime -m pip freeze | Set-Content -Encoding UTF8 "$Stage\dependencies.lock.txt"
+if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }
+Copy-Item "$Root\app.py","$Root\pipeline.py" -Destination "$Stage\app"
+Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md" -Destination $Stage
+Write-Host '[3/5] Bundling FFmpeg (with libass)'
+$FFZip = Join-Path $Cache 'ffmpeg-release-essentials.zip'
+if (-not (Test-Path $FFZip)) {
+    Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile "$FFZip.part"
+    Move-Item "$FFZip.part" $FFZip -Force
+}
+$FFExtract = Join-Path $Cache 'ffmpeg'
+if (Test-Path $FFExtract) { Remove-Item -Recurse -Force $FFExtract }
+Expand-Archive -Path $FFZip -DestinationPath $FFExtract
+$FF = Get-ChildItem $FFExtract -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+if (-not $FF) { throw 'FFmpeg missing in downloaded archive' }
+Copy-Item $FF.FullName,(Join-Path $FF.DirectoryName 'ffprobe.exe') -Destination "$Stage\tools\bin"
+Get-ChildItem $FF.Directory.Parent.FullName -File | Where-Object { $_.Name -match 'license|readme|copying' } | Copy-Item -Destination "$Stage\tools\bin"
+Run "$Stage\tools\bin\ffmpeg.exe" @('-version')
+$filters = & "$Stage\tools\bin\ffmpeg.exe" -hide_banner -filters 2>&1 | Out-String
+if ($filters -notmatch '\bsubtitles\b') { throw 'FFmpeg build lacks subtitles filter (libass)' }
+Write-Host '[4/5] Building EXE launcher'
+if (-not (Test-Path "$Builder\Scripts\python.exe")) { Run $Python @('-m','venv',$Builder) }
+$BuildPython="$Builder\Scripts\python.exe"
+Run $BuildPython @('-m','pip','install','pyinstaller>=6.11,<7')
+Run $BuildPython @('-m','PyInstaller','--noconfirm','--clean','--onefile','--windowed','--name','DoRaStudio','--distpath',$Stage,'--workpath',"$Cache\pyinstaller",'--specpath',$Cache,"$Root\launcher.py")
+# Real media smoke tests use bundled ffmpeg, no model downloads.
+$env:PATH="$Stage\tools\bin;$env:PATH"
+Run $Runtime @('-m','unittest','discover','-s','tests','-v')
+if ($SkipInstaller) { Write-Host "Portable folder: $Stage"; exit 0 }
+Write-Host '[5/5] Building installer with Inno Setup'
+$Candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")
+$ISCC = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $ISCC) { $cmd=Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($cmd) { $ISCC=$cmd.Source } }
+if (-not $ISCC) { throw 'Inno Setup 6 not found. Install from jrsoftware.org or winget install JRSoftware.InnoSetup; then rebuild.' }
+Run $ISCC @("$Root\installer.iss")
+$Setup=Join-Path $Out 'DoRaStudio_Setup_2.0_x64.exe'
+if (-not (Test-Path $Setup)) { throw 'Installer not found after compilation' }
+(Get-FileHash -Algorithm SHA256 $Setup).Hash + '  DoRaStudio_Setup_2.0_x64.exe' | Set-Content -Encoding ASCII "$Out\SHA256.txt"
+Write-Host "Installer: $Setup"

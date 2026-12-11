@@ -1,0 +1,88 @@
+# DoRa Studio v2.0 — Windows x64
+
+Chuyển video tiếng Trung sang tiếng Việt tự động: nhận URL hoặc file video, nhận diện lời thoại, dịch bằng AI local, tạo giọng nữ offline, tách/giữ nhạc nền, đồng bộ timeline, tạo SRT và xuất MP4 Full HD. Không cần CapCut, Ollama, OpenAI API hay tài khoản trả phí.
+
+**Tình trạng phát hành:** Đây là mã nguồn + bộ công cụ build, KHÔNG phải installer EXE đã biên dịch. Build EXE/installer cần Windows x64. Kiểm thử hiện tại dùng FFmpeg thật và mô phỏng AI; chưa kiểm thử mô hình thật và chưa kiểm chứng build trên Windows.
+
+## 1. Cách dễ nhất: tạo installer trên GitHub Actions
+
+1. Giải nén ZIP. Tạo repository GitHub riêng tư nếu muốn. Đưa toàn bộ file/thư mục trong `DoRa_Studio_v2.0` lên repository, **bao gồm thư mục ẩn `.github/workflows`**.
+2. Trên GitHub mở **Actions → Build DoRa Studio Windows installer → Run workflow**. Có thể cần bật Actions trong Settings. GitHub-hosted Windows runner sẽ cài dependency, tải FFmpeg, chạy test, tạo EXE launcher và installer bằng Inno Setup.
+3. Khi workflow thành công, tải artifact `DoRaStudio-Windows-x64`, giải nén, kiểm tra `SHA256.txt` nếu cần rồi chạy `DoRaStudio_Setup_2.0_x64.exe`.
+4. Cài đặt cho user hiện tại, mở DoRa Studio từ Start menu. Không cần cài Python hoặc FFmpeg riêng trên máy sử dụng. Lần đầu xử lý cần Internet tải AI models. GitHub Actions có hạn mức/chi phí tùy tài khoản và kích thước artifact.
+
+Workflow chưa được chạy trong môi trường này. Nếu thất bại, xem log bước tương ứng. Không có cam kết build thành công trên mọi Windows.
+
+## 2. Tự build trên Windows
+
+Yêu cầu: Windows 10/11 x64, Python 3.11 x64 bản đầy đủ từ python.org (có Tcl/Tk, pip), Inno Setup 6 mới (>= 6.3), Internet, ít nhất khoảng 15 GB trống cho build, thêm dung lượng cho mô hình/video. Nếu thiếu DLL MSVC, cài Microsoft Visual C++ 2015–2022 Redistributable x64 từ Microsoft. Không dùng Python Microsoft Store hoặc bản embeddable làm môi trường build.
+
+Có thể cài tool build bằng Terminal (chỉ trên máy build):
+
+```powershell
+winget install --id Python.Python.3.11 -e
+winget install --id JRSoftware.InnoSetup -e
+```
+
+Mở terminal mới hoặc nhấp đúp `BUILD_EXE.bat`. Script tạo `dist/DoRaStudio/` gồm launcher EXE, CPython riêng, toàn bộ thư viện AI CPU, FFmpeg và app. Inno Setup đóng gói thành `release/DoRaStudio_Setup_2.0_x64.exe` kèm SHA256. Không copy riêng launcher EXE khỏi thư mục portable: nó cần runtime và app bên cạnh.
+
+Nếu Python không có launcher `py`, dùng đường dẫn thật:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_windows.ps1 -Python 'C:\Python311\python.exe'
+```
+
+Chỉ build bản portable (không Inno Setup): thêm `-SkipInstaller`. Chạy `dist\DoRaStudio\DoRaStudio.exe`. Build tải các gói từ PyPI, PyTorch CPU và gyan.dev; phiên bản dependency có range, danh sách đã resolve lưu trong `dependencies.lock.txt`. Máy build cần mạng; không phải bản offline installer đầy đủ mô hình. Bộ cài chưa ký số, Windows có thể cảnh báo; kiểm tra nguồn và hash trước khi chạy, không tắt bảo mật hệ thống.
+
+## 3. Chạy mã nguồn để phát triển
+
+Python 3.11 x64, FFmpeg có filter subtitles (libass), nằm trong PATH hoặc `tools/bin/`.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe app.py
+```
+
+## 4. Sử dụng
+
+- Dán một hoặc nhiều URL (mỗi dòng một URL) hoặc bấm **Thêm video từ máy**. URL chỉ hoạt động nếu yt-dlp hỗ trợ và nền tảng cho phép; Douyin/Bilibili có thể chặn hoặc yêu cầu đăng nhập. Nếu lỗi, chọn file video đã tải hợp lệ. Không có công cụ vượt DRM hay giới hạn truy cập.
+- Chọn thư mục xuất, mặc định `Videos/DoRaStudio`. Whisper `small` là mặc định; `base` nhanh hơn; `medium` có thể chính xác hơn nhưng nặng.
+- Giữ nhạc nền mặc định, âm lượng 35%; vùng che dưới mặc định 0%. Có thể đặt 10–20% để che vùng phụ đề dính cứng, nhưng sẽ che cả hình. Đây là dải đen cố định, không dùng OCR, không xóa watermark.
+- Bấm **Bắt đầu xử lý**. Tác vụ chạy lần lượt, lỗi một video không ngăn video tiếp theo. Dừng có hiệu lực tại điểm an toàn, có thể phải đợi lúc tải model/suy luận. Tiến trình là ước lượng theo công đoạn, không phải ETA.
+- **Xem video** mở video thành phẩm bằng trình phát mặc định của Windows. **Lịch sử** xem các tác vụ đã chạy. Mỗi video có thư mục riêng, không ghi đè bản gốc.
+
+## 5. Luồng xử lý / file đầu ra
+
+Nguồn → yt-dlp (URL) hoặc file local → FFmpeg WAV → Faster Whisper → MarianMT → Demucs (giữ nhạc nền) → Piper female → FFmpeg mix + render.
+
+| File | Nội dung |
+| --- | --- |
+| video_vi_sub.mp4 | Video H.264/AAC, giọng Việt + nhạc nền + phụ đề cứng |
+| video_vi_clean.mp4 | Video lồng tiếng, không có phụ đề Việt cứng |
+| subtitle_vi.srt / subtitle_zh.srt | Phụ đề Việt / Trung |
+| voice_vi.wav | Track giọng nữ đồng bộ timeline |
+| background.wav | Nhạc nền đã tách (nếu bật) |
+| audio_mix.wav | Track phối hoàn chỉnh |
+| transcript.json | Mốc thời gian và lời thoại Trung/Việt |
+| process.log | Nhật ký FFmpeg/yt-dlp/Demucs nếu có |
+
+Video ngang 1920×1080; dọc 1080×1920; vuông 1080×1080. Giữ tỷ lệ hình, pad đen nếu khác tỷ lệ mục tiêu. Không crop mất nội dung. Vùng che tùy chọn áp dụng cả hai bản xuất. Nếu nguồn chất lượng thấp, upscale không phục hồi chi tiết.
+
+Lịch sử tại `%LOCALAPPDATA%\DoRaStudio\history.sqlite3`, cache model tại `%LOCALAPPDATA%\DoRaStudio\models` (trừ khi đã cấu hình HF_HOME/TORCH_HOME). Gỡ ứng dụng không xóa kết quả/cache. `_work` được giữ khi lỗi/dừng để chẩn đoán; khi thành công sẽ tự xóa. Xóa thủ công thư mục lỗi khi không còn cần.
+
+## 6. AI và cấu hình
+
+- Faster Whisper `small`, CPU int8; MarianMT `Helsinki-NLP/opus-mt-zh-vi`, CPU; Piper `vi_VN-vais1000-medium` nữ, CPU; Demucs `htdemucs`, CPU. Không gửi lời thoại lên dịch vụ dịch/TTS. Không cần API key. Mô hình tải lần đầu từ Hugging Face và kho trọng số Demucs; từ đó xử lý video local dựa trên cache. Tải URL và tải/cập nhật model vẫn cần Internet. Không cần GPU, nhưng có thể chậm. Khuyến nghị 16 GB RAM, SSD, 10–20 GB trống cho runtime/cache/video ngắn; video dài cần nhiều hơn. Đây là ước tính, không phải benchmark.
+- MarianMT dịch từng đoạn, chưa có hiểu ngữ cảnh xuyên video như LLM, đôi khi sai tên riêng hoặc thuật ngữ. Giọng Piper không clone người nói; có thể phát âm chưa chuẩn. Hệ thống tăng tốc đoạn đọc dài để vừa mốc thời gian; nếu quá 1.6x có cảnh báo. Demucs có thể còn sót tiếng Trung hoặc mất hiệu ứng. Không có tự nhận diện phụ đề Trung dính cứng hay tự kiểm định bản dịch.
+- Demucs 4.0.1 dùng checkpoint cũ nên subprocess chỉ tải checkpoint chính thức với `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`; không nhập checkpoint tùy ý. Chỉ dùng model từ nguồn đáng tin cậy.
+- Chỉ xử lý nội dung có quyền sử dụng. Giấy phép component/model xem THIRD_PARTY.md. Nếu phân phối installer, cần rà soát nghĩa vụ GPL/attribution và mã nguồn tương ứng.
+
+## 7. Kiểm thử
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Xem TEST_RESULTS.txt. Cần bổ sung kiểm thử end-to-end thật (video tiếng Trung 15–30 giây có quyền sử dụng, download model, thử Windows GUI, build/installer, video dọc/ngang, dừng tác vụ) trước khi sử dụng sản xuất.

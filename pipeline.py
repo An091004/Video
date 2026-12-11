@@ -1,0 +1,349 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event
+from typing import Callable
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parent
+VOICE = 'vi_VN-vais1000-medium'
+DATA = Path(os.getenv('LOCALAPPDATA', str(Path.home() / '.local' / 'share'))) / 'DoRaStudio'
+
+def python_cli():
+    exe = Path(sys.executable)
+    return str(exe.with_name('python.exe')) if exe.name.lower() == 'pythonw.exe' else str(exe)
+
+def model_environment():
+    DATA.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault('HF_HOME', str(DATA / 'models' / 'huggingface'))
+    os.environ.setdefault('TORCH_HOME', str(DATA / 'models' / 'torch'))
+    os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
+    os.environ.setdefault('HF_HUB_DISABLE_SYMLINKS_WARNING', '1')
+    os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
+RATE = 24000
+
+@dataclass
+class Config:
+    source: str
+    output: Path
+    model: str = 'Helsinki-NLP/opus-mt-zh-vi'
+    whisper: str = 'small'
+    keep_music: bool = True
+    burn: bool = True
+    music_volume: float = 0.30
+    mask_percent: int = 0  # optional fixed bottom band, not OCR
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    zh: str
+    vi: str = ''
+
+class Cancelled(Exception):
+    pass
+
+def tool(name: str) -> str:
+    for folder in (ROOT / 'tools' / 'bin', ROOT.parent / 'tools' / 'bin', ROOT / 'tools'):
+        for suffix in ('.exe', ''):
+            path = folder / (name + suffix)
+            if path.is_file():
+                return str(path)
+    result = shutil.which(name)
+    if not result:
+        raise RuntimeError(f'Không tìm thấy {name}. Cài FFmpeg hoặc đặt file vào tools/bin.')
+    return result
+
+def timestamp(seconds: float) -> str:
+    ms = max(0, round(seconds * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f'{h:02}:{m:02}:{s:02},{ms:03}'
+
+def write_srt(path: Path, rows: list[Segment], field: str) -> None:
+    with path.open('w', encoding='utf-8-sig', newline='\n') as f:
+        for i, s in enumerate(rows, 1):
+            line = re.sub(r'\s+', ' ', getattr(s, field)).strip()
+            f.write(f'{i}\n{timestamp(s.start)} --> {timestamp(s.end)}\n{line}\n\n')
+
+def normalize_segments(rows: list[Segment], duration: float) -> list[Segment]:
+    result = []
+    for s in sorted(rows, key=lambda x: x.start):
+        start = max(0, s.start, result[-1].end if result else 0)
+        end = min(duration, s.end)
+        if end - start >= 0.08 and s.zh.strip():
+            result.append(Segment(start, end, s.zh.strip(), s.vi))
+    return result
+
+def atempo_filters(factor: float) -> str:
+    filters = []
+    while factor > 2:
+        filters.append('atempo=2.0')
+        factor /= 2
+    while factor < 0.5:
+        filters.append('atempo=0.5')
+        factor *= 2
+    filters.append(f'atempo={factor:.8f}')
+    return ','.join(filters)
+
+def silence(out: wave.Wave_write, frames: int) -> None:
+    chunk = b'\x00' * (RATE * 2)
+    while frames > 0:
+        n = min(frames, RATE)
+        out.writeframesraw(chunk[:n * 2])
+        frames -= n
+
+class Pipeline:
+    def __init__(self, config: Config, log: Callable[[str], None], progress: Callable[[float], None], stop: Event):
+        model_environment()
+        self.cfg, self.log, self.progress, self.stop = config, log, progress, stop
+        self.ffmpeg = tool('ffmpeg')
+        self.ffprobe = tool('ffprobe')
+        self.work = self.dest = None
+        self.env = dict(os.environ)
+        self.env.pop('OPENAI_API_KEY', None)  # do not pass API credentials to subprocesses
+        self.env['PATH'] = str(Path(self.ffmpeg).parent) + os.pathsep + self.env.get('PATH', '')
+        self.env['PYTHONIOENCODING'] = 'utf-8'
+
+    def check(self):
+        if self.stop.is_set():
+            raise Cancelled('Đã yêu cầu dừng.')
+
+    def run_command(self, args: list, cwd: Path | None = None):
+        self.check()
+        logfile = self.work / 'process.log'
+        with logfile.open('ab') as f:
+            p = subprocess.Popen([str(x) for x in args], cwd=cwd, env=self.env,
+                                 stdout=f, stderr=subprocess.STDOUT,
+                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            try:
+                while p.poll() is None:
+                    if self.stop.wait(0.2):
+                        p.terminate()
+                        try:
+                            p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            p.wait()
+                        raise Cancelled('Đã dừng tiến trình.')
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+        if p.returncode:
+            with logfile.open('rb') as f:
+                f.seek(max(0, logfile.stat().st_size - 4500))
+                tail = f.read().decode('utf-8', errors='replace')
+            raise RuntimeError(f'{Path(str(args[0])).name} lỗi (mã {p.returncode}):\n{tail}')
+
+    def ff(self, *args, cwd=None):
+        self.run_command([self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', *args], cwd)
+
+    def probe(self, path: Path) -> dict:
+        self.check()
+        p = subprocess.run([self.ffprobe, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(path)],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), env=self.env)
+        if p.returncode:
+            raise RuntimeError(f'Không đọc được media: {p.stderr}')
+        return json.loads(p.stdout)
+
+    def acquire(self) -> Path:
+        source = self.cfg.source.strip()
+        if urlparse(source).scheme in ('http', 'https'):
+            self.log('Đang tải video qua yt-dlp (nếu nguồn hỗ trợ)…')
+            self.run_command([python_cli(), '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--no-progress', '--no-mtime', '--socket-timeout', '30',
+                              '--ffmpeg-location', str(Path(self.ffmpeg).parent),
+                              '-f', 'bv*[height<=1920]+ba/b[height<=1920]/b', '--merge-output-format', 'mp4',
+                              '-o', str(self.work / 'source.%(ext)s'), '--', source])
+            candidates = [p for p in self.work.glob('source.*') if p.suffix.lower() in {'.mp4','.webm','.mkv','.mov','.flv','.m4v','.avi','.ts'}]
+            if len(candidates) != 1:
+                raise RuntimeError('Không tìm được một video tải hoàn chỉnh. Hãy tải video hợp lệ và chọn file local.')
+            return candidates[0]
+        path = Path(source).expanduser().resolve()
+        if not path.is_file():
+            raise RuntimeError('File video không tồn tại.')
+        return path
+
+    def transcribe(self, audio: Path, duration: float) -> list[Segment]:
+        from faster_whisper import WhisperModel
+        self.log(f'Whisper {self.cfg.whisper}: nhận diện tiếng Trung trên CPU (lần đầu tải model).')
+        try:
+            model = WhisperModel(self.cfg.whisper, device='cpu', compute_type='int8', local_files_only=True)
+        except (OSError, ValueError):
+            model = WhisperModel(self.cfg.whisper, device='cpu', compute_type='int8')
+        self.check()
+        segments, _ = model.transcribe(str(audio), language='zh', task='transcribe', vad_filter=True, beam_size=5)
+        rows = []
+        for s in segments:
+            self.check()
+            rows.append(Segment(s.start, s.end, s.text))
+            self.progress(15 + 25 * min(1, s.end / duration))
+        rows = normalize_segments(rows, duration)
+        if not rows:
+            raise RuntimeError('Không nhận diện được lời thoại tiếng Trung.')
+        self.log(f'Nhận diện {len(rows)} đoạn.')
+        return rows
+
+    def translate(self, rows: list[Segment]):
+        import torch
+        from transformers import MarianMTModel, MarianTokenizer
+        self.log('MarianMT: dịch Trung → Việt trên CPU (lần đầu tải mô hình).')
+        try:
+            tokenizer = MarianTokenizer.from_pretrained(self.cfg.model, local_files_only=True)
+            model = MarianMTModel.from_pretrained(self.cfg.model, local_files_only=True).eval()
+        except OSError:
+            tokenizer = MarianTokenizer.from_pretrained(self.cfg.model)
+            model = MarianMTModel.from_pretrained(self.cfg.model).eval()
+        with torch.inference_mode():
+            for offset in range(0, len(rows), 8):
+                self.check()
+                batch = rows[offset:offset+8]
+                tokens = tokenizer([r.zh for r in batch], return_tensors='pt', padding=True,
+                                   truncation=True, max_length=512)
+                generated = model.generate(**tokens, max_new_tokens=256, num_beams=4)
+                texts = tokenizer.batch_decode(generated, skip_special_tokens=True)
+                if len(texts) != len(batch) or not all(t.strip() for t in texts):
+                    raise RuntimeError('Bản dịch thiếu hoặc rỗng; kiểm tra mô hình.')
+                for r, text in zip(batch, texts):
+                    r.vi = text.strip()
+                self.progress(40 + 15 * (offset+len(batch))/len(rows))
+                self.log(f'Dịch {offset+len(batch)}/{len(rows)} đoạn.')
+
+    def voice_model(self):
+        from huggingface_hub import hf_hub_download
+        from piper import PiperVoice
+        self.log('Piper: chuẩn bị giọng nữ tiếng Việt offline (lần đầu tải mô hình).')
+        prefix = 'vi/vi_VN/vais1000/medium/' + VOICE + '.onnx'
+        from huggingface_hub.errors import LocalEntryNotFoundError
+        def get(name):
+            try:
+                return hf_hub_download('rhasspy/piper-voices', name, revision='e929968', local_files_only=True)
+            except LocalEntryNotFoundError:
+                return hf_hub_download('rhasspy/piper-voices', name, revision='e929968')
+        model, config = get(prefix), get(prefix+'.json')
+        return PiperVoice.load(model, config_path=config)
+
+    def synthesize(self, voice, text, path):
+        with wave.open(str(path), 'wb') as output:
+            voice.synthesize_wav(text, output)
+
+    def separate(self, audio: Path) -> Path:
+        self.log('Demucs: tách nhạc nền và hiệu ứng khỏi lời thoại (CPU).')
+        self.env['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
+        self.run_command([python_cli(), '-m', 'demucs', '-n', 'htdemucs', '--two-stems=vocals', '-d', 'cpu', '-j', '1', '-o', str(self.work / 'stems'), str(audio)])
+        bg = self.work / 'stems' / 'htdemucs' / audio.stem / 'no_vocals.wav'
+        if not bg.is_file():
+            raise RuntimeError('Demucs không tạo được nhạc nền. Không tự thay bằng âm thanh gốc để tránh lẫn tiếng Trung.')
+        return bg
+
+    def dub(self, rows: list[Segment], duration: float, outpath: Path):
+        voice = self.voice_model()
+        self.log('Tạo giọng nữ Piper và căn theo timeline…')
+        total = round(duration * RATE)
+        cursor = 0
+        with wave.open(str(outpath), 'wb') as out:
+            out.setnchannels(1); out.setsampwidth(2); out.setframerate(RATE)
+            for i, s in enumerate(rows, 1):
+                self.check()
+                start = max(cursor, round(s.start * RATE))
+                end = min(total, round(s.end * RATE))
+                if end <= start:
+                    continue
+                mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'
+                self.synthesize(voice, s.vi, mp3)
+                self.check()
+                data = self.probe(mp3)
+                actual = float(data['format']['duration'])
+                slot = (end-start)/RATE
+                if not math.isfinite(actual) or actual <= 0:
+                    raise RuntimeError('TTS trả về âm thanh không hợp lệ.')
+                factor = max(1.0, actual / slot * 1.03) if actual > slot else 1.0
+                if factor > 1.6:
+                    self.log(f'Cảnh báo đoạn {i}: lời Việt dài, cần tăng tốc {factor:.2f}x; nên kiểm tra lại.')
+                self.ff('-i', mp3, '-af', atempo_filters(factor) + ',apad', '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
+                silence(out, start-cursor)
+                with wave.open(str(pcm), 'rb') as part:
+                    frames = part.readframes(end-start)
+                out.writeframesraw(frames)
+                silence(out, end-start-len(frames)//2)
+                cursor = end
+                self.progress(65 + 23*i/len(rows))
+                if i == len(rows) or i % 5 == 0:
+                    self.log(f'Lồng tiếng {i}/{len(rows)} đoạn.')
+            silence(out, total-cursor)
+
+    def run(self) -> Path:
+        if not 0 <= self.cfg.music_volume <= 1 or not 0 <= self.cfg.mask_percent <= 40:
+            raise ValueError('Cấu hình âm lượng hoặc vùng che không hợp lệ.')
+        self.cfg.output.mkdir(parents=True, exist_ok=True)
+        import tempfile
+        self.dest = Path(tempfile.mkdtemp(prefix='DoRa_' + time.strftime('%Y%m%d_%H%M%S') + '_', dir=self.cfg.output.resolve()))
+        self.work = self.dest / '_work'; self.work.mkdir()
+        self.log(f'Thư mục kết quả: {self.dest}')
+        source = self.acquire(); self.progress(5)
+        info = self.probe(source)
+        vs = next((x for x in info['streams'] if x['codec_type']=='video' and not x.get('disposition',{}).get('attached_pic')), None)
+        if not vs or not any(x['codec_type']=='audio' for x in info['streams']):
+            raise RuntimeError('Video cần có hình ảnh và ít nhất một luồng âm thanh.')
+        try:
+            duration = float(vs.get('duration') or info['format']['duration'])
+        except (ValueError, KeyError):
+            duration = float(info['format']['duration'])
+        if not math.isfinite(duration) or duration <= 0:
+            raise RuntimeError('Thời lượng video không hợp lệ.')
+        audio = self.work / 'original.wav'
+        self.ff('-i', source, '-map', '0:a:0', '-vn', '-af', 'aresample=async=1:first_pts=0,apad', '-t', str(duration), '-ac','2','-ar','44100','-c:a','pcm_s16le',audio)
+        self.progress(15)
+        rows = self.transcribe(audio, duration)
+        write_srt(self.dest / 'subtitle_zh.srt', rows, 'zh')
+        self.translate(rows)
+        write_srt(self.dest / 'subtitle_vi.srt', rows, 'vi')
+        (self.dest / 'transcript.json').write_text(json.dumps([vars(s) for s in rows],ensure_ascii=False,indent=2),encoding='utf-8')
+        background = None
+        if self.cfg.keep_music:
+            background = self.separate(audio)
+            self.ff('-i',background,'-af','apad','-t',str(duration),'-c:a','pcm_s16le',self.dest/'background.wav')
+            background = self.dest / 'background.wav'
+        self.progress(65)
+        voice = self.dest / 'voice_vi.wav'
+        self.dub(rows,duration,voice)
+        self.log('Ghép âm thanh tiếng Việt và xuất video 1080…')
+        mix = self.dest / 'audio_mix.wav'
+        if background:
+            self.ff('-i',voice,'-i',background,'-filter_complex',f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0[v];[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={self.cfg.music_volume:.4f}[b];[v][b]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[a]', '-map','[a]','-c:a','pcm_s16le',mix)
+        else:
+            self.ff('-i',voice,'-ac','2','-ar','44100','-c:a','pcm_s16le',mix)
+        w,h = vs['width'],vs['height']
+        rotation = next((x.get('rotation',0) for x in vs.get('side_data_list',[]) if 'rotation' in x),vs.get('tags',{}).get('rotate',0))
+        if abs(int(float(rotation)))%180 == 90:
+            w,h=h,w
+        target = (1080,1920) if h>w else ((1080,1080) if h==w else (1920,1080))
+        tw,th=target
+        vf=f'scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+        if self.cfg.mask_percent:
+            band = max(2, int(th*self.cfg.mask_percent/100)//2*2)
+            vf += f',drawbox=x=0:y={th-band}:w=iw:h={band}:color=black:t=fill'
+        self.ff('-i',source,'-i',mix,'-map',f"0:{vs['index']}",'-map','1:a:0','-vf',vf,'-c:v','libx264','-preset','fast','-crf','20','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-t',str(duration),'-movflags','+faststart',self.dest/'video_vi_clean.mp4')
+        self.progress(95)
+        if self.cfg.burn:
+            # Relative ASCII subtitle filename avoids Windows drive-colon escaping.
+            self.ff('-i','video_vi_clean.mp4','-vf',"subtitles=subtitle_vi.srt:force_style='FontName=Arial,FontSize=20,Outline=2,Shadow=0,Alignment=2,MarginV=20'",'-c:v','libx264','-preset','fast','-crf','20','-pix_fmt','yuv420p','-c:a','copy','-movflags','+faststart','video_vi_sub.mp4',cwd=self.dest)
+        self.check()
+        if (self.work / 'process.log').exists():
+            shutil.copyfile(self.work / 'process.log', self.dest / 'process.log')
+        shutil.rmtree(self.work)
+        self.progress(100)
+        self.log('Hoàn tất. Kiểm tra bản dịch và nghe thử trước khi đăng.')
+        return self.dest

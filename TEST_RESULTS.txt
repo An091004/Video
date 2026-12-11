@@ -1,0 +1,14 @@
+test_atempo (test_pipeline.Helpers.test_atempo) ... ok
+test_normalize (test_pipeline.Helpers.test_normalize) ... ok
+test_srt (test_pipeline.Helpers.test_srt) ... ok
+test_timestamp (test_pipeline.Helpers.test_timestamp) ... ok
+test_cancel (test_pipeline.RenderSmoke.test_cancel) ... ok
+test_landscape_mask_and_music (test_pipeline.RenderSmoke.test_landscape_mask_and_music) ... ok
+test_portrait_no_music (test_pipeline.RenderSmoke.test_portrait_no_music) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 4.887s
+
+OK
+
+Environment: Linux, Python 3.13, real FFmpeg/FFprobe. AI speech recognition, translation, separation and TTS mocked. Windows app/installer and actual AI models NOT tested. Python source syntax checked via compileall.
