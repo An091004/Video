@@ -1,21 +1,76 @@
 from __future__ import annotations
-import json, os, queue, sqlite3, subprocess, sys, threading, traceback
+import os, queue, sqlite3, subprocess, sys, threading, traceback
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tkinter import Tk, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
 from pipeline import Config, Pipeline, Cancelled, DATA, tool
 
 
+@contextmanager
 def connect_history():
     DATA.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DATA/'history.sqlite3')
-    db.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT NOT NULL, status TEXT NOT NULL, output TEXT, detail TEXT)')
-    db.commit()
-    return db
+    with closing(sqlite3.connect(DATA / 'history.sqlite3')) as db, db:
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS jobs('
+            'id INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT NOT NULL, '
+            'status TEXT NOT NULL, output TEXT, detail TEXT)'
+        )
+        yield db
 
 
 def record(source, status, output=None, detail=''):
     with connect_history() as db:
         db.execute('INSERT INTO jobs(source,status,output,detail) VALUES(?,?,?,?)', (source,status,str(output) if output else None,detail))
+
+
+def run_batch(sources, opts, stop, emit):
+    success = fail = 0
+
+    def save_history(source, status, output=None, detail=''):
+        try:
+            record(source, status, output, detail)
+        except (sqlite3.Error, OSError) as exc:
+            emit(('log', f'Không lưu được lịch sử xử lý: {exc}'))
+
+    try:
+        for i, source in enumerate(sources):
+            if stop.is_set():
+                break
+            emit(('log', f'--- Video {i + 1}/{len(sources)} ---'))
+            pipe = None
+            try:
+                pipe = Pipeline(
+                    Config(source=source, **opts),
+                    lambda text: emit(('log', text)),
+                    lambda percent: emit(('progress', (100 * i + percent) / len(sources))),
+                    stop,
+                )
+                dest = pipe.run()
+            except Cancelled as exc:
+                save_history(source, 'Đã dừng', pipe.dest if pipe else None, str(exc))
+                break
+            except Exception as exc:
+                fail += 1
+                emit(('log', f'Lỗi: {exc}'))
+                if pipe and pipe.dest:
+                    error_log = pipe.dest / 'error.log'
+                    try:
+                        error_log.write_text(traceback.format_exc(), encoding='utf-8')
+                    except OSError as log_error:
+                        emit(('log', f'Không ghi được chi tiết lỗi: {log_error}'))
+                    else:
+                        emit(('log', f'Chi tiết lỗi: {error_log}'))
+                save_history(source, 'Lỗi', pipe.dest if pipe else None, str(exc))
+            else:
+                success += 1
+                emit(('path', str(dest)))
+                save_history(source, 'Hoàn tất', dest)
+            emit(('progress', 100 * (i + 1) / len(sources)))
+    except Exception as exc:
+        emit(('log', f'Lỗi điều phối: {exc}'))
+    finally:
+        status = 'Đã dừng' if stop.is_set() else 'Kết thúc'
+        emit(('done', f'{status}: {success} thành công, {fail} lỗi / {len(sources)} video.'))
 
 
 def open_path(path):
@@ -59,42 +114,22 @@ class App(Tk):
         self.log.configure(state='normal'); self.log.insert(END,str(text)+'\n'); self.log.see(END); self.log.configure(state='disabled')
     def start(self):
         if self.worker and self.worker.is_alive(): return
-        sources=list(dict.fromkeys(s.strip().strip('"') for s in self.sources.get('1.0',END).splitlines() if s.strip()))
+        lines = self.sources.get('1.0', END).splitlines()
+        cleaned_sources = (line.strip().strip('"').strip() for line in lines)
+        sources = list(dict.fromkeys(source for source in cleaned_sources if source))
+        output = self.output.get().strip().strip('"').strip()
         try:
-            if not sources or not self.output.get().strip(): raise ValueError('Nhập ít nhất một nguồn và thư mục kết quả.')
+            if not sources or not output:
+                raise ValueError('Nhập ít nhất một nguồn và thư mục kết quả.')
             music, mask = float(self.music.get()), int(self.mask.get())
             if not 0<=music<=100 or not 0<=mask<=40: raise ValueError('Nhạc nền 0–100%, vùng che 0–40%.')
             tool('ffmpeg'); tool('ffprobe')
-            opts=dict(output=Path(self.output.get()).expanduser(),whisper=self.whisper.get(),keep_music=self.keep.get(),music_volume=music/100,mask_percent=mask)
+            opts=dict(output=Path(output).expanduser(),whisper=self.whisper.get(),keep_music=self.keep.get(),music_volume=music/100,mask_percent=mask)
         except Exception as exc: messagebox.showerror('Cấu hình',str(exc)); return
         self.stop.clear(); self.startbtn.configure(state='disabled'); self.stopbtn.configure(state='normal'); self.progress.set(0); self.last=None
-        def job():
-            success=fail=0
-            try:
-                for i,source in enumerate(sources):
-                    if self.stop.is_set(): break
-                    self.events.put(('log',f'--- Video {i+1}/{len(sources)} ---')); pipe=None
-                    try:
-                        pipe=Pipeline(Config(source=source,**opts),lambda s:self.events.put(('log',s)),lambda p:self.events.put(('progress',100*i/len(sources)+p/len(sources))),self.stop)
-                        dest=pipe.run(); success+=1; self.events.put(('path',str(dest))); record(source,'Hoàn tất',dest)
-                    except Cancelled as exc:
-                        record(source,'Đã dừng',pipe.dest if pipe else None,str(exc)); break
-                    except Exception as exc:
-                        fail += 1
-                        self.events.put(('log', f'Lỗi: {exc}'))
-                        if pipe and pipe.dest:
-                            error_log = pipe.dest / 'error.log'
-                            try:
-                                error_log.write_text(traceback.format_exc(), encoding='utf-8')
-                            except OSError as log_error:
-                                self.events.put(('log', f'Không ghi được chi tiết lỗi: {log_error}'))
-                            else:
-                                self.events.put(('log', f'Chi tiết lỗi: {error_log}'))
-                        record(source, 'Lỗi', pipe.dest if pipe else None, str(exc))
-                    self.events.put(('progress',100*(i+1)/len(sources)))
-            except Exception as exc: self.events.put(('log',f'Lỗi điều phối: {exc}'))
-            finally: self.events.put(('done',f'{"Đã dừng" if self.stop.is_set() else "Kết thúc"}: {success} thành công, {fail} lỗi / {len(sources)} video.'))
-        self.worker=threading.Thread(target=job,daemon=True); self.worker.start(); self.status.set('Đang xử lý…')
+        self.worker = threading.Thread(target=run_batch, args=(sources, opts, self.stop, self.events.put), daemon=True)
+        self.worker.start()
+        self.status.set('Đang xử lý…')
     def cancel(self): self.stop.set(); self.stopbtn.configure(state='disabled'); self.status.set('Đang dừng ở bước an toàn…')
     def poll(self):
         try:
@@ -118,10 +153,19 @@ class App(Tk):
         except Exception as exc: messagebox.showerror('Lỗi',str(exc))
     def history(self):
         from tkinter import Toplevel
+
+        try:
+            with connect_history() as db:
+                rows = db.execute(
+                    "SELECT created, status, source, COALESCE(output,'') FROM jobs ORDER BY id DESC LIMIT 500"
+                ).fetchall()
+        except (sqlite3.Error, OSError) as exc:
+            messagebox.showerror('Lịch sử', f'Không mở được lịch sử xử lý: {exc}', parent=self)
+            return
         win=Toplevel(self); win.title('Lịch sử xử lý'); win.geometry('900x420'); cols=('date','status','source','out'); tree=ttk.Treeview(win,columns=cols,show='headings')
         for col,caption,width in zip(cols,['Thời gian UTC','Trạng thái','Nguồn','Kết quả'],[150,110,260,350]): tree.heading(col,text=caption); tree.column(col,width=width)
-        with connect_history() as db:
-            for row in db.execute('SELECT created,status,source,COALESCE(output,\'\') FROM jobs ORDER BY id DESC LIMIT 500'): tree.insert('',END,values=row)
+        for row in rows:
+            tree.insert('', END, values=row)
         def open_selected(event=None):
             if tree.selection():
                 p=tree.item(tree.selection()[0],'values')[3]

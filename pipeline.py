@@ -169,6 +169,8 @@ def normalize_segments(rows: list[Segment], duration: float) -> list[Segment]:
     return result
 
 def atempo_filters(factor: float) -> str:
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError('Tốc độ giọng đọc phải là số dương hữu hạn.')
     filters = []
     while factor > 2:
         filters.append('atempo=2.0')
@@ -185,6 +187,41 @@ def silence(out: wave.Wave_write, frames: int) -> None:
         n = min(frames, RATE)
         out.writeframesraw(chunk[:n * 2])
         frames -= n
+
+def _media_duration(stream: dict, info: dict) -> float:
+    for value in (stream.get('duration'), (info.get('format') or {}).get('duration')):
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    raise RuntimeError('FFprobe không đọc được thời lượng hợp lệ của video.')
+
+
+def _render_size(stream: dict) -> tuple[int, int]:
+    width, height = stream.get('width'), stream.get('height')
+    if not all(isinstance(size, int) and size > 0 for size in (width, height)):
+        raise RuntimeError('FFprobe không đọc được chiều rộng hoặc chiều cao của video.')
+
+    rotations = [entry.get('rotation') for entry in (stream.get('side_data_list') or ())]
+    rotations.append((stream.get('tags') or {}).get('rotate'))
+    for value in rotations:
+        try:
+            rotation = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(rotation):
+            if abs(round(rotation)) % 180 == 90:
+                width, height = height, width
+            break
+
+    if height > width:
+        return 1080, 1920
+    if height == width:
+        return 1080, 1080
+    return 1920, 1080
+
 
 class Pipeline:
     def __init__(self, config: Config, log: Callable[[str], None], progress: Callable[[float], None], stop: Event):
@@ -374,6 +411,22 @@ class Pipeline:
                     self.log(f'Lồng tiếng {i}/{len(rows)} đoạn.')
             silence(out, total-cursor)
 
+    def _render_mp4(self, filename: str, *args, cwd=None):
+        staged = self.work / filename
+        self.ff(*args, staged, cwd=cwd)
+        self.check()
+        if not staged.is_file() or staged.stat().st_size == 0:
+            raise RuntimeError(f'FFmpeg không tạo được tệp video {filename}.')
+        staged.replace(self.dest / filename)
+
+    def _cleanup_work(self):
+        try:
+            if (self.work / 'process.log').exists():
+                shutil.copyfile(self.work / 'process.log', self.dest / 'process.log')
+            shutil.rmtree(self.work)
+        except OSError as exc:
+            self.log(f'Video đã xuất. Không dọn được thư mục tạm {self.work}: {exc}')
+
     def run(self) -> Path:
         if not 0 <= self.cfg.music_volume <= 1 or not 0 <= self.cfg.mask_percent <= 40:
             raise ValueError('Cấu hình âm lượng hoặc vùng che không hợp lệ.')
@@ -384,15 +437,15 @@ class Pipeline:
         self.log(f'Thư mục kết quả: {self.dest}')
         source = self.acquire(); self.progress(5)
         info = self.probe(source)
-        vs = next((x for x in info['streams'] if x['codec_type']=='video' and not x.get('disposition',{}).get('attached_pic')), None)
-        if not vs or not any(x['codec_type']=='audio' for x in info['streams']):
+        streams = info.get('streams') or []
+        vs = next((
+            stream for stream in streams
+            if stream.get('codec_type') == 'video' and not (stream.get('disposition') or {}).get('attached_pic')
+        ), None)
+        if not vs or not any(stream.get('codec_type') == 'audio' for stream in streams):
             raise RuntimeError('Video cần có hình ảnh và ít nhất một luồng âm thanh.')
-        try:
-            duration = float(vs.get('duration') or info['format']['duration'])
-        except (ValueError, KeyError):
-            duration = float(info['format']['duration'])
-        if not math.isfinite(duration) or duration <= 0:
-            raise RuntimeError('Thời lượng video không hợp lệ.')
+        duration = _media_duration(vs, info)
+        tw, th = _render_size(vs)
         audio = self.work / 'original.wav'
         self.ff('-i', source, '-map', '0:a:0', '-vn', '-af', 'aresample=async=1:first_pts=0,apad', '-t', str(duration), '-ac','2','-ar','44100','-c:a','pcm_s16le',audio)
         self.progress(15)
@@ -415,25 +468,26 @@ class Pipeline:
             self.ff('-i',voice,'-i',background,'-filter_complex',f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0[v];[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={self.cfg.music_volume:.4f}[b];[v][b]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:latency=1[a]', '-map','[a]','-c:a','pcm_s16le',mix)
         else:
             self.ff('-i',voice,'-ac','2','-ar','44100','-c:a','pcm_s16le',mix)
-        w,h = vs['width'],vs['height']
-        rotation = next((x.get('rotation',0) for x in vs.get('side_data_list',[]) if 'rotation' in x),vs.get('tags',{}).get('rotate',0))
-        if abs(int(float(rotation)))%180 == 90:
-            w,h=h,w
-        target = (1080,1920) if h>w else ((1080,1080) if h==w else (1920,1080))
-        tw,th=target
         vf=f'scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1'
         if self.cfg.mask_percent:
             band = max(2, int(th*self.cfg.mask_percent/100)//2*2)
             vf += f',drawbox=x=0:y={th-band}:w=iw:h={band}:color=black:t=fill'
-        self.ff('-i',source,'-i',mix,'-map',f"0:{vs['index']}",'-map','1:a:0','-vf',vf,'-c:v','libx264','-preset','fast','-crf','20','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-t',str(duration),'-movflags','+faststart',self.dest/'video_vi_clean.mp4')
+        self._render_mp4(
+            'video_vi_clean.mp4', '-i', source, '-i', mix, '-map', f"0:{vs['index']}", '-map', '1:a:0',
+            '-vf', vf, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart',
+        )
         self.progress(95)
         if self.cfg.burn:
             # Relative ASCII subtitle filename avoids Windows drive-colon escaping.
-            self.ff('-i','video_vi_clean.mp4','-vf',"subtitles=subtitle_vi.srt:force_style='FontName=Arial,FontSize=20,Outline=2,Shadow=0,Alignment=2,MarginV=20'",'-c:v','libx264','-preset','fast','-crf','20','-pix_fmt','yuv420p','-c:a','copy','-movflags','+faststart','video_vi_sub.mp4',cwd=self.dest)
+            self._render_mp4(
+                'video_vi_sub.mp4', '-i', 'video_vi_clean.mp4', '-vf',
+                "subtitles=subtitle_vi.srt:force_style='FontName=Arial,FontSize=20,Outline=2,Shadow=0,Alignment=2,MarginV=20'",
+                '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'copy',
+                '-movflags', '+faststart', cwd=self.dest,
+            )
         self.check()
-        if (self.work / 'process.log').exists():
-            shutil.copyfile(self.work / 'process.log', self.dest / 'process.log')
-        shutil.rmtree(self.work)
+        self._cleanup_work()
         self.progress(100)
         self.log('Hoàn tất. Kiểm tra bản dịch và nghe thử trước khi đăng.')
         return self.dest

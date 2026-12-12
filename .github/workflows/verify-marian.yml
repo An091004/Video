@@ -3,9 +3,10 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - app.py
       - pipeline.py
       - requirements.txt
-      - tests/marian_smoke.py
+      - 'tests/**'
       - .github/workflows/verify-marian.yml
 permissions:
   contents: read
@@ -23,6 +24,8 @@ jobs:
         with:
           python-version: '3.11'
           architecture: x64
+      - name: Run regression tests
+        run: python -m unittest discover -s tests -v
       - name: Install the application dependencies
         shell: pwsh
         run: |

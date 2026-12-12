@@ -7,8 +7,13 @@ import unittest
 import wave
 from pathlib import Path
 from threading import Event
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
-from pipeline import Cancelled, Config, Pipeline, Segment, atempo_filters, normalize_segments, timestamp, write_srt, RATE
+from pipeline import (
+    RATE, Cancelled, Config, Pipeline, Segment, _marian_model_dir, _media_duration, _render_size,
+    atempo_filters, normalize_segments, timestamp, write_srt,
+)
 
 class Helpers(unittest.TestCase):
     def test_timestamp(self):
@@ -19,10 +24,157 @@ class Helpers(unittest.TestCase):
         self.assertEqual([(s.start,s.end) for s in rows],[(0,1.2),(1.2,2),(2,2.5)])
     def test_atempo(self):
         self.assertEqual(atempo_filters(4), 'atempo=2.0,atempo=2.00000000')
+    def test_atempo_rejects_nonpositive_and_nonfinite_values(self):
+        for value in (0, -1, float('inf'), float('-inf'), float('nan')):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                atempo_filters(value)
+
+    def test_duration_uses_valid_stream_then_container(self):
+        self.assertEqual(_media_duration({'duration': '1.5'}, {'format': {'duration': '2.5'}}), 1.5)
+        for invalid in (None, '', 'N/A', '0.000000', -1, 'Infinity', 'NaN'):
+            with self.subTest(duration=invalid):
+                self.assertEqual(_media_duration({'duration': invalid}, {'format': {'duration': '2.5'}}), 2.5)
+
+    def test_duration_rejects_metadata_without_valid_length(self):
+        with self.assertRaisesRegex(RuntimeError, 'thời lượng'):
+            _media_duration({'duration': None}, {'format': None})
+
+    def test_render_size_tolerates_bad_rotation_and_respects_valid_rotation(self):
+        stream = {'width': 160, 'height': 90, 'side_data_list': [{'rotation': 'N/A'}], 'tags': {'rotate': 'nan'}}
+        self.assertEqual(_render_size(stream), (1920, 1080))
+        stream['tags']['rotate'] = '-89.999'
+        self.assertEqual(_render_size(stream), (1080, 1920))
+        stream['side_data_list'][0]['rotation'] = 0
+        self.assertEqual(_render_size(stream), (1920, 1080))
+        self.assertEqual(_render_size({'width': 100, 'height': 100}), (1080, 1080))
+
+    def test_render_size_rejects_missing_dimensions(self):
+        with self.assertRaisesRegex(RuntimeError, 'chiều rộng'):
+            _render_size({'height': 90})
+
     def test_srt(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'test.srt'; write_srt(p,[Segment(0,1,'你好','Xin chào')],'vi')
             self.assertIn('00:00:00,000 --> 00:00:01,000\nXin chào',p.read_text(encoding='utf-8-sig'))
+
+class ExportSafety(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory(prefix='DoRa fixture ')
+        self.addCleanup(workspace.cleanup)
+        self.dest = Path(workspace.name)
+        self.work = self.dest / '_work'
+        self.work.mkdir()
+        self.events = []
+        self.stop = Event()
+        with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+            self.pipe = Pipeline(Config('unused', self.dest), self.events.append, lambda value: None, self.stop)
+        self.pipe.dest, self.pipe.work = self.dest, self.work
+
+    def test_cancel(self):
+        self.stop.set()
+        with self.assertRaises(Cancelled):
+            self.pipe.check()
+
+    def test_failed_mp4_keeps_partial_file_in_work_dir(self):
+        def render_then_fail(*args, cwd=None):
+            args[-1].write_bytes(b'partial MP4')
+            raise RuntimeError('disk full')
+
+        with patch.object(self.pipe, 'ff', side_effect=render_then_fail), self.assertRaisesRegex(RuntimeError, 'disk full'):
+            self.pipe._render_mp4('video_vi_clean.mp4')
+        self.assertFalse((self.dest / 'video_vi_clean.mp4').exists())
+        self.assertTrue((self.work / 'video_vi_clean.mp4').exists())
+
+    def test_mp4_is_exposed_only_after_successful_render(self):
+        def render(*args, cwd=None):
+            self.assertEqual(cwd, self.dest)
+            self.assertFalse((self.dest / 'video_vi_sub.mp4').exists())
+            args[-1].write_bytes(b'completed MP4 fixture')
+
+        with patch.object(self.pipe, 'ff', side_effect=render):
+            self.pipe._render_mp4('video_vi_sub.mp4', cwd=self.dest)
+        self.assertEqual((self.dest / 'video_vi_sub.mp4').read_bytes(), b'completed MP4 fixture')
+        self.assertFalse((self.work / 'video_vi_sub.mp4').exists())
+
+    def test_render_requires_nonempty_mp4(self):
+        def empty_render(*args, cwd=None):
+            args[-1].touch()
+
+        with patch.object(self.pipe, 'ff', side_effect=empty_render), self.assertRaisesRegex(RuntimeError, 'FFmpeg'):
+            self.pipe._render_mp4('video_vi_sub.mp4')
+        self.assertFalse((self.dest / 'video_vi_sub.mp4').exists())
+
+    def test_cleanup_failure_keeps_result_and_process_log(self):
+        final = self.dest / 'video_vi_sub.mp4'
+        final.write_bytes(b'completed result')
+        (self.work / 'process.log').write_text('FFmpeg completed', encoding='utf-8')
+        with patch('pipeline.shutil', wraps=shutil) as filesystem:
+            filesystem.rmtree.side_effect = PermissionError('file in use')
+            self.pipe._cleanup_work()
+        self.assertEqual(final.read_bytes(), b'completed result')
+        self.assertEqual((self.dest / 'process.log').read_text(encoding='utf-8'), 'FFmpeg completed')
+        self.assertTrue(self.work.is_dir())
+        self.assertTrue(any('Không dọn được' in message for message in self.events))
+
+
+class MarianCache(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.folder = Path(workspace.name)
+        for name in ('config.json', 'source.spm', 'target.spm', 'vocab.json', 'pytorch_model.bin'):
+            (self.folder / name).write_bytes(b'test data')
+        self.model = 'Helsinki-NLP/opus-mt-zh-vi'
+        self.hub = ModuleType('huggingface_hub')
+        self.hub.constants = SimpleNamespace(HF_HUB_OFFLINE=False)
+        self.hub.snapshot_download = Mock(return_value=str(self.folder))
+        self.errors = ModuleType('huggingface_hub.errors')
+        self.errors.LocalEntryNotFoundError = type('LocalEntryNotFoundError', (Exception,), {})
+        modules = patch.dict(sys.modules, {'huggingface_hub': self.hub, 'huggingface_hub.errors': self.errors})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def test_partial_cache_is_repaired_online(self):
+        source = self.folder / 'source.spm'
+        source.unlink()
+
+        def snapshot(model, **kwargs):
+            if not kwargs.get('local_files_only'):
+                source.write_bytes(b'recovered tokenizer file')
+            return str(self.folder)
+
+        self.hub.snapshot_download.side_effect = snapshot
+        self.assertEqual(_marian_model_dir(self.model, Mock()), self.folder)
+        calls = self.hub.snapshot_download.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].kwargs['local_files_only'])
+        self.assertIn('*.spm', calls[1].kwargs['allow_patterns'])
+
+    def test_incomplete_offline_cache_reports_missing_file(self):
+        (self.folder / 'source.spm').unlink()
+        self.hub.constants.HF_HUB_OFFLINE = True
+        with self.assertRaisesRegex(RuntimeError, 'offline.*source[.]spm'):
+            _marian_model_dir(self.model, Mock())
+        self.hub.snapshot_download.assert_called_once_with(self.model, local_files_only=True)
+
+    def test_complete_offline_cache_needs_no_download(self):
+        self.hub.constants.HF_HUB_OFFLINE = True
+        self.assertEqual(_marian_model_dir(self.model, Mock()), self.folder)
+        self.hub.snapshot_download.assert_called_once_with(self.model, local_files_only=True)
+
+    def test_empty_cached_weight_triggers_redownload(self):
+        weights = self.folder / 'pytorch_model.bin'
+        weights.write_bytes(b'')
+
+        def snapshot(model, **kwargs):
+            if kwargs.get('force_download'):
+                weights.write_bytes(b'recovered weights')
+            return str(self.folder)
+
+        self.hub.snapshot_download.side_effect = snapshot
+        self.assertEqual(_marian_model_dir(self.model, Mock()), self.folder)
+        self.assertTrue(self.hub.snapshot_download.call_args.kwargs['force_download'])
+
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'Need FFmpeg on PATH')
 class RenderSmoke(unittest.TestCase):
@@ -30,15 +182,10 @@ class RenderSmoke(unittest.TestCase):
         self.render_case('160x90', (1920,1080), True, 10)
     def test_portrait_no_music(self):
         self.render_case('90x160', (1080,1920), False, 0)
-    def test_cancel(self):
-        with tempfile.TemporaryDirectory() as d:
-            stop=Event(); stop.set()
-            pipe=Pipeline(Config('unused',Path(d)),lambda s:None,lambda p:None,stop)
-            with self.assertRaises(Cancelled): pipe.check()
     def render_case(self, size, expected, keep_music, mask_percent):
         ffmpeg=shutil.which('ffmpeg')
-        with tempfile.TemporaryDirectory() as d:
-            base=Path(d); source=base/'video.mp4'
+        with tempfile.TemporaryDirectory(prefix='DoRa tiếng Việt ') as d:
+            base=Path(d); source=base/'video tiếng Trung.mp4'
             subprocess.run([ffmpeg,'-v','error','-y','-f','lavfi','-i',f'color=c=blue:s={size}:r=10:d=2','-f','lavfi','-i','sine=frequency=330:duration=2','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(source)],check=True)
             class MockPipeline(Pipeline):
                 def transcribe(self,audio,duration): return [Segment(0.2,0.9,'你好'),Segment(1.2,1.7,'谢谢')]
@@ -48,7 +195,7 @@ class RenderSmoke(unittest.TestCase):
                 def voice_model(self): return None
                 def synthesize(self,voice,text,path):
                     subprocess.run([ffmpeg,'-v','error','-y','-f','lavfi','-i','sine=frequency=600:duration=0.95','-c:a','pcm_s16le',str(path)],check=True)
-            pipeline=MockPipeline(Config(str(source),base/'out',keep_music=keep_music,mask_percent=mask_percent),lambda s:None,lambda p:None,Event())
+            pipeline=MockPipeline(Config(str(source),base/'Kết quả',keep_music=keep_music,mask_percent=mask_percent),lambda s:None,lambda p:None,Event())
             dest=pipeline.run()
             for filename in ('video_vi_clean.mp4','video_vi_sub.mp4','subtitle_vi.srt','voice_vi.wav','audio_mix.wav','transcript.json'):
                 self.assertGreater((dest/filename).stat().st_size,0)
