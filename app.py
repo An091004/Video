@@ -80,7 +80,17 @@ class App(Tk):
                     except Cancelled as exc:
                         record(source,'Đã dừng',pipe.dest if pipe else None,str(exc)); break
                     except Exception as exc:
-                        fail+=1; self.events.put(('log',f'Lỗi: {exc}')); record(source,'Lỗi',pipe.dest if pipe else None,str(exc))
+                        fail += 1
+                        self.events.put(('log', f'Lỗi: {exc}'))
+                        if pipe and pipe.dest:
+                            error_log = pipe.dest / 'error.log'
+                            try:
+                                error_log.write_text(traceback.format_exc(), encoding='utf-8')
+                            except OSError as log_error:
+                                self.events.put(('log', f'Không ghi được chi tiết lỗi: {log_error}'))
+                            else:
+                                self.events.put(('log', f'Chi tiết lỗi: {error_log}'))
+                        record(source, 'Lỗi', pipe.dest if pipe else None, str(exc))
                     self.events.put(('progress',100*(i+1)/len(sources)))
             except Exception as exc: self.events.put(('log',f'Lỗi điều phối: {exc}'))
             finally: self.events.put(('done',f'{"Đã dừng" if self.stop.is_set() else "Kết thúc"}: {success} thành công, {fail} lỗi / {len(sources)} video.'))

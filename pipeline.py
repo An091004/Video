@@ -64,6 +64,88 @@ def tool(name: str) -> str:
         raise RuntimeError(f'Không tìm thấy {name}. Cài FFmpeg hoặc đặt file vào tools/bin.')
     return result
 
+MARIAN_REQUIRED_FILES = ('config.json', 'source.spm', 'target.spm', 'vocab.json')
+MARIAN_WEIGHTS = ('model.safetensors', 'pytorch_model.bin')
+
+
+def _missing_marian_files(folder: Path) -> list[str]:
+    def usable(name: str) -> bool:
+        path = folder / name
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except FileNotFoundError:
+            return False
+
+    missing = [name for name in MARIAN_REQUIRED_FILES if not usable(name)]
+    for name in MARIAN_WEIGHTS:
+        if usable(name):
+            return missing
+        index = folder / f'{name}.index.json'
+        if not index.is_file():
+            continue
+        try:
+            shards = set(json.loads(index.read_text(encoding='utf-8'))['weight_map'].values())
+        except (ValueError, KeyError, AttributeError, TypeError):
+            continue
+        if shards and all(isinstance(shard, str) and usable(shard) for shard in shards):
+            return missing
+    return [*missing, 'trọng số PyTorch/Safetensors']
+
+
+def _marian_model_dir(model: str, log: Callable[[str], None]) -> Path:
+    folder = Path(model)
+    if folder.is_dir():
+        missing = _missing_marian_files(folder)
+        if missing:
+            raise RuntimeError(f'Thư mục MarianMT {folder} thiếu tệp hoặc có tệp rỗng: {", ".join(missing)}.')
+        return folder
+
+    from huggingface_hub import constants, snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    cached = None
+    missing = []
+    try:
+        cached = Path(snapshot_download(model, local_files_only=True))
+        missing = _missing_marian_files(cached)
+    except LocalEntryNotFoundError:
+        pass
+    except OSError as exc:
+        raise RuntimeError(f'MarianMT không đọc được bộ nhớ đệm của {model}: {exc}') from exc
+    if cached is not None and not missing:
+        log('MarianMT: dùng mô hình đã lưu.')
+        return cached
+
+    detail = f'Thiếu tệp hoặc có tệp rỗng: {", ".join(missing)}.' if missing else 'Chưa có mô hình trong bộ nhớ đệm.'
+    if constants.HF_HUB_OFFLINE:
+        raise RuntimeError(f'MarianMT chưa sẵn sàng để chạy offline. {detail} Kết nối Internet để tải mô hình một lần.')
+
+    log(f'MarianMT: đang tải mô hình {model}. {detail}')
+    try:
+        # A zero-byte file can still be registered in the Hub cache.
+        force_download = cached is not None and any(
+            path.is_file() and path.stat().st_size == 0
+            for path in (cached / name for name in (*MARIAN_REQUIRED_FILES, *MARIAN_WEIGHTS))
+        )
+        folder = Path(snapshot_download(
+            model,
+            allow_patterns=('*.json', '*.spm', 'model*.safetensors', 'pytorch_model*.bin'),
+            force_download=force_download,
+        ))
+        missing = _missing_marian_files(folder)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            f'Không tải được MarianMT {model}. {detail} '
+            f'Kiểm tra kết nối Hugging Face, dung lượng và quyền ghi bộ nhớ đệm. Chi tiết: {exc}'
+        ) from exc
+    if missing:
+        raise RuntimeError(
+            f'MarianMT chưa tải đủ tệp: {", ".join(missing)}. '
+            f'Kiểm tra kết nối Hugging Face và bộ nhớ đệm tại {folder}.'
+        )
+    return folder
+
+
 def timestamp(seconds: float) -> str:
     ms = max(0, round(seconds * 1000))
     h, ms = divmod(ms, 3600000)
@@ -197,15 +279,23 @@ class Pipeline:
         return rows
 
     def translate(self, rows: list[Segment]):
-        import torch
-        from transformers import MarianMTModel, MarianTokenizer
-        self.log('MarianMT: dịch Trung → Việt trên CPU (lần đầu tải mô hình).')
+        self.log('MarianMT: dịch Trung → Việt trên CPU.')
         try:
-            tokenizer = MarianTokenizer.from_pretrained(self.cfg.model, local_files_only=True)
-            model = MarianMTModel.from_pretrained(self.cfg.model, local_files_only=True).eval()
-        except OSError:
-            tokenizer = MarianTokenizer.from_pretrained(self.cfg.model)
-            model = MarianMTModel.from_pretrained(self.cfg.model).eval()
+            import torch
+            from transformers import MarianMTModel, MarianTokenizer
+        except (ImportError, OSError, RuntimeError) as exc:
+            raise RuntimeError(f'MarianMT không nạp được thư viện dịch. Hãy kiểm tra bộ cài DoRa Studio. Chi tiết: {exc}') from exc
+
+        model_dir = _marian_model_dir(self.cfg.model, self.log)
+        self.check()
+        try:
+            tokenizer = MarianTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+            model = MarianMTModel.from_pretrained(str(model_dir), local_files_only=True).eval()
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AssertionError) as exc:
+            raise RuntimeError(
+                f'MarianMT tìm thấy tệp nhưng không nạp được mô hình từ {model_dir}. '
+                f'Kiểm tra tính toàn vẹn của bộ mô hình và phiên bản thư viện dịch. Chi tiết: {exc}'
+            ) from exc
         with torch.inference_mode():
             for offset in range(0, len(rows), 8):
                 self.check()

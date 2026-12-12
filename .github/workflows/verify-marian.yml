@@ -1,0 +1,33 @@
+name: Verify MarianMT on Windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - pipeline.py
+      - requirements.txt
+      - tests/marian_smoke.py
+      - .github/workflows/verify-marian.yml
+permissions:
+  contents: read
+jobs:
+  marian:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      PYTHONUTF8: '1'
+      PYTHONPATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Install the application dependencies
+        shell: pwsh
+        run: |
+          python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -r requirements.txt
+      - name: Reproduce and verify MarianMT
+        run: python -u tests/marian_smoke.py
