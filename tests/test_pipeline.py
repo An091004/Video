@@ -118,6 +118,22 @@ class ExportSafety(unittest.TestCase):
 
 
 class PhaseHandoff(unittest.TestCase):
+    def test_impossible_wav_or_disk_size_rejected_before_ffmpeg(self):
+        for duration, free, message in [('1e100', 10**15, 'WAV'), ('30', 4_000_000, 'dung lượng')]:
+            with self.subTest(duration=duration), tempfile.TemporaryDirectory() as tmp, \
+                    patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'), \
+                    patch('pipeline.shutil.disk_usage', return_value=SimpleNamespace(free=free)):
+                pipe = Pipeline(Config('source.mp4', Path(tmp)), Mock(), Mock(), Event())
+                pipe.acquire = Mock(return_value=Path('source.mp4'))
+                pipe.probe = Mock(return_value={'streams': [
+                    {'codec_type': 'video', 'width': 90, 'height': 160, 'index': 0, 'duration': duration},
+                    {'codec_type': 'audio'},
+                ]})
+                pipe.ff = Mock(side_effect=AssertionError('should not start FFmpeg'))
+                with self.assertRaisesRegex(RuntimeError, message):
+                    pipe.run_phase('recognize', Path(tmp))
+                pipe.ff.assert_not_called()
+
     def test_new_instances_read_previous_phase_files(self):
         with tempfile.TemporaryDirectory(prefix='DoRa Việt ') as tmp, \
                 patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):

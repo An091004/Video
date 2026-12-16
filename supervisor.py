@@ -15,6 +15,8 @@ from threading import Event
 from pipeline import PHASES, Cancelled, Config, Pipeline, new_destination, python_cli
 
 IDLE_SECONDS = 15 * 60
+EVENT_BATCH = 128
+MAX_EVENT_BYTES = 64 * 1024
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
@@ -26,6 +28,8 @@ def _worker():
     config.output = Path(config.output)
     with (dest / 'progress.jsonl').open('a', encoding='utf-8', buffering=1) as journal:
         def send(kind, value):
+            if isinstance(value, str) and len(value) > 8000:
+                value = value[:8000] + '…'
             print(json.dumps([kind, value], ensure_ascii=False), file=journal, flush=True)
 
         try:
@@ -47,15 +51,34 @@ def _windows_job(proc):
     if sys.platform != 'win32':
         return None
     import ctypes
-    from ctypes.wintypes import HANDLE
+    from ctypes.wintypes import DWORD, HANDLE
+    from ctypes import c_size_t, c_longlong, c_ulonglong
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ('process_time', c_longlong), ('job_time', c_longlong), ('flags', DWORD),
+            ('min_working_set', c_size_t), ('max_working_set', c_size_t), ('active_limit', DWORD),
+            ('affinity', c_size_t), ('priority', DWORD), ('scheduling', DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [('basic', BasicLimits), ('io_counters', c_ulonglong * 6),
+                    ('memory_limits_and_peaks', c_size_t * 4)]
 
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateJobObjectW.restype = HANDLE
     kernel.AssignProcessToJobObject.argtypes = (HANDLE, HANDLE)
+    kernel.SetInformationJobObject.argtypes = (HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD)
     kernel.TerminateJobObject.argtypes = (HANDLE, ctypes.c_uint)
     kernel.CloseHandle.argtypes = (HANDLE,)
     handle = kernel.CreateJobObjectW(None, None)
     if handle:
+        # Keep explicit tree termination as a fallback if Windows restricts job limits.
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            import logging
+            logging.warning('DoRa: Windows job limits unavailable (%s)', ctypes.get_last_error())
         # CPython's Popen holds the original process handle, so no PID lookup is needed.
         if kernel.AssignProcessToJobObject(handle, int(proc._handle)):
             return kernel, handle
@@ -95,11 +118,19 @@ def _events(stream):
     # A record may be only partially written while the worker is still running.
     while True:
         offset = stream.tell()
-        line = stream.readline()
+        line = stream.readline(MAX_EVENT_BYTES + 1)
+        if len(line) > MAX_EVENT_BYTES:
+            raise RuntimeError('Bản ghi progress.jsonl quá dài. Kiểm tra worker.log.')
         if not line.endswith(b'\n'):
             stream.seek(offset)
             return
-        yield json.loads(line)
+        try:
+            event = json.loads(line)
+            if not isinstance(event, list) or len(event) != 2:
+                raise ValueError('Expected an event pair')
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError('Bản ghi progress.jsonl không hợp lệ. Kiểm tra worker.log.') from exc
+        yield event
 
 
 def _bytes_written(dest):
@@ -120,10 +151,16 @@ def _tool_progress(path):
     try:
         with path.open('rb') as f:
             f.seek(max(0, path.stat().st_size - 8192))
-            counters = re.findall(rb'(\d+(?:\.\d+)?[kKMGT]?)/\d+(?:\.\d+)?[kKMGT]?\s*\[', f.read())
-    except FileNotFoundError:
+            counters = re.findall(
+                rb'(?<![\d.])(\d{1,20}(?:\.\d{1,9})?)([kKMGT]?)/\d{1,20}(?:\.\d{1,9})?[kKMGT]?\s*\[',
+                f.read(8192),
+            )
+    except OSError:
         return None
-    return counters[-1] if counters else None
+    if not counters:
+        return None
+    value, unit = counters[-1]
+    return float(value) * 1000 ** (b'KMGT'.index(unit.upper()) + 1 if unit else 0)
 
 
 class VideoJob:
@@ -176,8 +213,12 @@ class VideoJob:
         while True:
             # Check exit first, then drain all final events, even on a fast exit.
             code = proc.poll()
+            count = 0
             for kind, value in _events(events):
-                if kind == 'stage':
+                if self.stop.is_set():
+                    raise Cancelled(f'Đã dừng tại bước {stage}.')
+                count += 1
+                if kind == 'stage' and value != stage:
                     stage = value
                     self.log(stage)
                     last = started = time.monotonic()
@@ -186,7 +227,7 @@ class VideoJob:
                 elif kind == 'log':
                     self.log(value)
                 elif kind == 'progress':
-                    if value > percent:
+                    if percent < value <= 100:
                         percent = value
                         last = time.monotonic()
                         self.progress(value)
@@ -194,7 +235,11 @@ class VideoJob:
                     failure = value
                 elif kind == 'done':
                     done = value == phase
+                if count == EVENT_BATCH:
+                    break
 
+            if code is not None and count == EVENT_BATCH:
+                continue  # Drain a fast worker's final records before checking its exit code.
             if code is not None:
                 if code == 0 and done and not failure:
                     return
@@ -208,11 +253,10 @@ class VideoJob:
                 size = _bytes_written(self.dest)
                 path = self.dest / ('_work/process.log' if stage.startswith('Demucs') else 'worker.log')
                 current = _tool_progress(path)
-                if size > written or (current is not None and current != counter):
-                    last = now
-                written = max(written, size)
-                if current is not None:
-                    counter = current
+                if size > written:
+                    written, last = size, now
+                if current is not None and (counter is None or current > counter):
+                    counter, last = current, now
                 elapsed = int(now - started)
                 self.status(f'{stage} · {elapsed // 60:02d}:{elapsed % 60:02d}')
                 next_tick = now + 1
@@ -221,7 +265,8 @@ class VideoJob:
                         f'{stage} — không có tiến triển trong {limit:g} giây. '
                         f'Đã dừng video này. Xem {self.dest / "worker.log"} và thư mục _work.'
                     )
-            self.stop.wait(0.2)
+            if count < EVENT_BATCH:
+                self.stop.wait(0.2)
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['--worker']:

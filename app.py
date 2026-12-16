@@ -1,16 +1,17 @@
 from __future__ import annotations
-import os, queue, sqlite3, subprocess, sys, threading, traceback
+import os, sqlite3, subprocess, sys, threading, traceback
 from contextlib import closing, contextmanager
+from collections import deque
 from pathlib import Path
-from tkinter import Tk, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
+from tkinter import Tk, TclError, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
 from pipeline import Config, Cancelled, DATA, tool
 from supervisor import VideoJob
 
 
 @contextmanager
-def connect_history():
+def connect_history(*, timeout=5.0):
     DATA.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(DATA / 'history.sqlite3')) as db, db:
+    with closing(sqlite3.connect(DATA / 'history.sqlite3', timeout=timeout)) as db, db:
         db.execute(
             'CREATE TABLE IF NOT EXISTS jobs('
             'id INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP, source TEXT NOT NULL, '
@@ -81,11 +82,34 @@ def open_path(path):
     else: subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open', str(path)])
 
 
+class UiEvents:
+    """Keep the latest state and a bounded log preview even when Tk is busy."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lines = deque(maxlen=128)
+        self.values = {}
+
+    def put(self, event):
+        key, value = event
+        with self.lock:
+            if key == 'log':
+                self.lines.append(str(value)[:8192])
+            else:
+                self.values[key] = value
+
+    def drain(self):
+        with self.lock:
+            values, self.values = self.values, {}
+            lines = list(self.lines)
+            self.lines.clear()
+        return values, lines
+
+
 class App(Tk):
     def __init__(self):
         super().__init__()
         self.title('DoRa Studio 2.0 | AI Video Translator'); self.geometry('960x760'); self.minsize(820,650)
-        self.configure(bg='#f3f6fa'); self.events=queue.Queue(); self.stop=threading.Event(); self.worker=None; self.last=None
+        self.configure(bg='#f3f6fa'); self.events=UiEvents(); self.stop=threading.Event(); self.worker=None; self.last=None
         self.output=StringVar(value=str(Path.home()/'Videos'/'DoRaStudio')); self.whisper=StringVar(value='small'); self.keep=BooleanVar(value=True)
         self.music=DoubleVar(value=35); self.mask=IntVar(value=0); self.progress=DoubleVar(value=0); self.status=StringVar(value='Sẵn sàng')
         style=ttk.Style(self); style.theme_use('clam'); style.configure('TFrame',background='#f3f6fa'); style.configure('TLabel',background='#f3f6fa',foreground='#18324a',font=('Segoe UI',10)); style.configure('TCheckbutton',background='#f3f6fa',font=('Segoe UI',10)); style.configure('TButton',padding=7,font=('Segoe UI',10)); style.configure('Accent.TButton',background='#1467b4',foreground='white',font=('Segoe UI',11,'bold')); style.map('Accent.TButton',background=[('active','#0c508e'),('disabled','#a6b8ca')]); style.configure('Horizontal.TProgressbar',background='#1467b4')
@@ -113,8 +137,17 @@ class App(Tk):
     def pick_out(self):
         path=filedialog.askdirectory();
         if path: self.output.set(path)
-    def append(self,text):
-        self.log.configure(state='normal'); self.log.insert(END,str(text)+'\n'); self.log.see(END); self.log.configure(state='disabled')
+    def append(self, text):
+        self.log.configure(state='normal')
+        try:
+            self.log.insert(END, str(text) + '\n')
+            # Keep a bounded preview. Detailed diagnostics stay in the video folder.
+            self.log.delete('1.0', 'end - 1501 lines')
+            self.log.delete('1.0', 'end - 250000 chars')
+            self.log.see(END)
+        finally:
+            self.log.configure(state='disabled')
+
     def start(self):
         if self.worker and self.worker.is_alive(): return
         lines = self.sources.get('1.0', END).splitlines()
@@ -130,23 +163,40 @@ class App(Tk):
             opts=dict(output=Path(output).expanduser(),whisper=self.whisper.get(),keep_music=self.keep.get(),music_volume=music/100,mask_percent=mask)
         except Exception as exc: messagebox.showerror('Cấu hình',str(exc)); return
         self.stop.clear(); self.startbtn.configure(state='disabled'); self.stopbtn.configure(state='normal'); self.progress.set(0); self.last=None
-        self.worker = threading.Thread(target=run_batch, args=(sources, opts, self.stop, self.events.put), daemon=True)
-        self.worker.start()
+        try:
+            self.worker = threading.Thread(target=run_batch, args=(sources, opts, self.stop, self.events.put), daemon=True)
+            self.worker.start()
+        except (RuntimeError, OSError, MemoryError) as exc:
+            self.worker = None
+            self.startbtn.configure(state='normal')
+            self.stopbtn.configure(state='disabled')
+            self.status.set('Không thể bắt đầu xử lý.')
+            messagebox.showerror('DoRa Studio', f'Không khởi tạo được luồng xử lý. Chi tiết: {exc}')
+            return
         self.status.set('Đang xử lý…')
     def cancel(self): self.stop.set(); self.stopbtn.configure(state='disabled'); self.status.set('Đang dừng video và các tiến trình con…')
     def poll(self):
         try:
-            while True:
-                key,val=self.events.get_nowait()
-                if key=='log': self.append(val)
-                elif key=='path': self.last=Path(val)
-                elif key=='progress':
-                    self.progress.set(val)
-                elif key=='status' and not self.stop.is_set():
-                    self.status.set(f'{self.progress.get():.0f}% · {val}')
-                elif key=='done': self.status.set(val); self.append(val); self.startbtn.configure(state='normal'); self.stopbtn.configure(state='disabled')
-        except queue.Empty: pass
-        self.after(100,self.poll)
+            values, lines = self.events.drain()
+            if 'path' in values:
+                self.last = Path(values['path'])
+            if 'done' in values:
+                self.startbtn.configure(state='normal')
+                self.stopbtn.configure(state='disabled')
+                self.status.set(values['done'])
+                lines.append(values['done'])
+            if 'progress' in values:
+                self.progress.set(values['progress'])
+            if 'done' not in values and 'status' in values and not self.stop.is_set():
+                self.status.set(f"{self.progress.get():.0f}% · {values['status']}")
+            if lines:
+                self.append('\n'.join(lines)[-65536:])
+        except (TclError, UnicodeError):
+            self.report_callback_exception(*sys.exc_info())
+        finally:
+            if self.winfo_exists():
+                self.after(100, self.poll)
+
     def open_output(self):
         try:
             p=self.last or Path(self.output.get()); p.mkdir(parents=True,exist_ok=True); open_path(p)
@@ -159,12 +209,16 @@ class App(Tk):
         from tkinter import Toplevel
 
         try:
-            with connect_history() as db:
+            # A busy writer must not freeze Tk or block the Stop button.
+            with connect_history(timeout=0.1) as db:
                 rows = db.execute(
                     "SELECT created, status, source, COALESCE(output,'') FROM jobs ORDER BY id DESC LIMIT 500"
                 ).fetchall()
         except (sqlite3.Error, OSError) as exc:
-            messagebox.showerror('Lịch sử', f'Không mở được lịch sử xử lý: {exc}', parent=self)
+            detail = f'Không mở được lịch sử xử lý: {exc}'
+            if getattr(exc, 'sqlite_errorcode', None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                detail = f'Lịch sử đang bận, hãy mở lại sau vài giây. Chi tiết: {exc}'
+            messagebox.showerror('Lịch sử', detail, parent=self)
             return
         win=Toplevel(self); win.title('Lịch sử xử lý'); win.geometry('900x420'); cols=('date','status','source','out'); tree=ttk.Treeview(win,columns=cols,show='headings')
         for col,caption,width in zip(cols,['Thời gian UTC','Trạng thái','Nguồn','Kết quả'],[150,110,260,350]): tree.heading(col,text=caption); tree.column(col,width=width)

@@ -201,6 +201,22 @@ def _media_duration(stream: dict, info: dict) -> float:
     raise RuntimeError('FFprobe không đọc được thời lượng hợp lệ của video.')
 
 
+def _check_audio_space(work: Path, duration: float, keep_music: bool):
+    # The 44.1 kHz stereo PCM files are larger than the 24 kHz mono voice track.
+    stereo_bytes = 44100 * 2 * 2
+    if duration > (0xffffffff - 36) / stereo_bytes:
+        raise RuntimeError('Thời lượng vượt giới hạn tệp WAV 32-bit. Kiểm tra thời lượng hoặc cắt video ngắn hơn.')
+    # original.wav, audio_mix.wav, voice_vi.wav and optionally background.wav.
+    # Stems, video output, and first-use model downloads require additional space.
+    required = math.ceil(duration * ((2 + int(keep_music)) * stereo_bytes + RATE * 2))
+    free = shutil.disk_usage(work).free
+    if required > free:
+        raise RuntimeError(
+            f'Không đủ dung lượng cho âm thanh. Cần ít nhất {math.ceil(required / 1048576)} MiB, '
+            f'còn {free // 1048576} MiB. Chọn thư mục trên ổ khác hoặc giải phóng dung lượng.'
+        )
+
+
 def _render_size(stream: dict) -> tuple[int, int]:
     width, height = stream.get('width'), stream.get('height')
     if not all(isinstance(size, int) and size > 0 for size in (width, height)):
@@ -497,6 +513,7 @@ class Pipeline:
             raise RuntimeError('Video cần có hình ảnh và ít nhất một luồng âm thanh.')
         duration = _media_duration(vs, info)
         tw, th = _render_size(vs)
+        _check_audio_space(self.work, duration, self.cfg.keep_music)
         self.stage('FFmpeg · Trích âm thanh')
         audio = self.work / 'original.wav'
         self.ff('-i', source, '-map', '0:a:0', '-vn', '-af', 'aresample=async=1:first_pts=0,apad', '-t', str(duration), '-ac','2','-ar','44100','-c:a','pcm_s16le',audio)

@@ -2,6 +2,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,7 +14,7 @@ from unittest.mock import Mock, patch
 import launcher
 from app import run_batch
 from pipeline import Cancelled, Config, PHASES, python_cli
-from supervisor import VideoJob, _events, _tool_progress
+from supervisor import VideoJob, _events, _tool_progress, _windows_job
 
 CHILD = """
 import json, os, sys, time, subprocess
@@ -130,13 +132,77 @@ for i in range(80):
     def test_tool_counter_does_not_follow_clock_or_log_noise(self):
         log = self.root / 'process.log'
         log.write_bytes(b'10%|#| 2.5/25.0 [00:02]\r10%|#| 2.5/25.0 [00:05]\nretry')
-        self.assertEqual(_tool_progress(log), b'2.5')
+        self.assertEqual(_tool_progress(log), 2.5)
+        log.write_bytes(b'1.2M/10M [00:10]')
+        self.assertEqual(_tool_progress(log), 1_200_000)
 
     def test_invalid_timeout_cannot_disable_supervision(self):
         for value in ('0', 'nan', 'inf', '-1'):
             with self.subTest(value=value), patch.dict(os.environ, DORA_IDLE_TIMEOUT=value), self.assertRaises(ValueError):
                 self.job.run()
         self.assertIsNone(self.job.dest)
+
+
+    def test_stop_does_not_need_to_drain_the_whole_journal(self):
+        events = io.BytesIO(b'["log","waiting"]\n' * 12000)
+        self.job.dest = self.root
+        self.job.log = lambda text: self.stop.set()
+        proc = Mock()
+        proc.poll.return_value = None
+        with self.assertRaises(Cancelled):
+            self.job._watch(proc, events, 2, 'recognize')
+        self.assertLess(events.tell(), 5000)
+
+    def test_fast_exit_drains_multiple_chunks_and_keeps_done(self):
+        self.job.dest = self.root
+        events = io.BytesIO(b'["log","line"]\n' * 500 + b'["done","render"]\n')
+        proc = Mock()
+        proc.poll.return_value = 0
+        self.job._watch(proc, events, 5, 'render')
+        self.assertEqual(len(self.messages), 500)
+
+    def test_partial_oversize_line_does_not_read_whole_file(self):
+        stream = io.BytesIO(b'X' * 300000)
+        with self.assertRaisesRegex(RuntimeError, 'progress.jsonl'):
+            list(_events(stream))
+        self.assertLess(stream.tell(), 100000)
+
+    def test_repeated_stage_and_retry_counter_do_not_hide_stall(self):
+        self.job.dest = self.root
+        proc = Mock()
+        clock = [0.0]
+        def tick(seconds):
+            clock[0] += seconds
+        self.job.stop = Mock()
+        self.job.stop.is_set.return_value = False
+        self.job.stop.wait.side_effect = tick
+        proc.poll.side_effect = lambda: None if clock[0] < 8 else 73
+        with patch('supervisor.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('supervisor._events', return_value=[('stage', 'Demucs')]), \
+                patch('supervisor._tool_progress', side_effect=lambda path: 1 + int(clock[0]) % 2), \
+                self.assertRaises(TimeoutError):
+            self.job._watch(proc, io.BytesIO(), 2, 'render')
+        self.assertLess(clock[0], 5)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows job objects')
+    def test_losing_last_job_handle_stops_worker_when_gui_dies(self):
+        code = "import time,sys; sys.stdin.read(1); time.sleep(0.8); print('still running')"
+        with subprocess.Popen([python_cli(), '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                job = _windows_job(proc)
+                self.assertIsNotNone(job)
+                kernel, handle = job
+                try:
+                    with proc.stdin:
+                        proc.stdin.write(b'1')
+                finally:
+                    kernel.CloseHandle(handle)
+                # Windows can use exit code zero when terminating a job on close.
+                proc.wait(timeout=4)
+                self.assertEqual(proc.stdout.read(), b'')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 class LauncherTests(unittest.TestCase):

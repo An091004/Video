@@ -1,11 +1,13 @@
 import sqlite3
+from tkinter import TclError
 import tempfile
 import unittest
+import time
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
-from app import App, connect_history, record, run_batch
+from app import App, UiEvents, connect_history, record, run_batch
 from pipeline import Cancelled
 
 
@@ -18,6 +20,19 @@ class JobHistory(unittest.TestCase):
             self.assertEqual(rows, [('video.mp4', 'Hoàn tất', 'ket-qua')])
             with self.assertRaises(sqlite3.ProgrammingError):
                 db.execute('SELECT 1')
+
+    def test_busy_history_does_not_freeze_main_window(self):
+        with tempfile.TemporaryDirectory() as workspace, patch('app.DATA', Path(workspace)):
+            record('test.mp4', 'Hoàn tất', 'output')
+            with connect_history() as writer, patch('app.messagebox.showerror') as show_error:
+                writer.execute('BEGIN EXCLUSIVE')
+                start = time.monotonic()
+                App.history(Mock())
+                delay = time.monotonic() - start
+                self.assertLess(delay, 1.5, f'History blocked the UI for {delay:.2f}s')
+                show_error.assert_called_once()
+            with connect_history() as reader:
+                self.assertEqual(reader.execute('SELECT COUNT(*) FROM jobs').fetchone(), (1,))
 
     def test_history_read_error_shows_an_actionable_message(self):
         window = Mock()
@@ -72,6 +87,55 @@ class JobHistory(unittest.TestCase):
             App.start(window)
         tool.assert_not_called()
         show_error.assert_called_once_with('Cấu hình', 'Nhập ít nhất một nguồn và thư mục kết quả.')
+
+
+class UiResponsiveness(unittest.TestCase):
+    def window(self):
+        window = Mock(worker=None, stop=Event(), events=UiEvents())
+        window.poll = lambda: App.poll(window)
+        window.progress.get.return_value = 0
+        return window
+
+    def test_progress_bursts_are_coalesced_without_losing_done_or_path(self):
+        window = self.window()
+        window.events.put(('path', 'result'))
+        for i in range(20000):
+            window.events.put(('progress', i / 200))
+            window.events.put(('log', f'line {i}'))
+        window.events.put(('done', 'finished'))
+        self.assertLessEqual(len(window.events.lines), 128)
+        window.poll()
+        window.progress.set.assert_called_once_with(19999 / 200)
+        window.startbtn.configure.assert_called_with(state='normal')
+        window.status.set.assert_called_with('finished')
+        self.assertEqual(window.last, Path('result'))
+        window.append.assert_called_once()
+        self.assertIn('line 19999', window.append.call_args.args[0])
+        self.assertEqual(window.events.drain(), ({}, []))
+
+    def test_widget_error_keeps_polling_and_unlocks_buttons(self):
+        window = self.window()
+        window.append.side_effect = TclError('widget error')
+        window.events.put(('log', 'line'))
+        window.events.put(('done', 'finished'))
+        window.poll()
+        window.after.assert_called_once()
+        window.startbtn.configure.assert_called_with(state='normal')
+        window.stopbtn.configure.assert_called_with(state='disabled')
+
+    def test_failed_thread_start_allows_retry(self):
+        window = self.window()
+        window.sources.get.return_value = 'file.mp4'
+        window.output.get.return_value = 'output'
+        window.music.get.return_value = 40
+        window.mask.get.return_value = 0
+        with patch('app.tool'), patch('app.threading.Thread') as thread, patch('app.messagebox.showerror') as show:
+            thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+            App.start(window)
+        self.assertIsNone(window.worker)
+        window.startbtn.configure.assert_called_with(state='normal')
+        window.stopbtn.configure.assert_called_with(state='disabled')
+        show.assert_called_once()
 
 
 if __name__ == '__main__':

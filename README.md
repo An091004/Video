@@ -79,7 +79,11 @@ Lịch sử tại `%LOCALAPPDATA%\DoRaStudio\history.sqlite3`, cache model tại
 
 DoRa chạy lần lượt ba tiến trình riêng cho nhận dạng, dịch và dựng video để giải phóng bộ nhớ giữa các bước. Nếu một tiến trình thoát bất thường, cửa sổ vẫn mở và hiển thị lỗi của video đó. Lịch sử lưu đường dẫn thư mục kết quả. Phụ đề và video đã xuất xong được giữ lại.
 
-Nếu không thấy tiến độ mới, dữ liệu đầu ra tăng hoặc bộ đếm tải/tách nhạc thay đổi trong 15 phút, DoRa dừng video đó và chuyển sang video tiếp theo. Với máy chậm hoặc lần đầu tải mô hình lớn, có thể đặt biến môi trường `DORA_IDLE_TIMEOUT` thành số giây dương trước khi mở DoRa. Ví dụ, `1800` tương ứng với 30 phút. Một bước dài không phát tín hiệu tiến độ cũng có thể bị dừng.
+Nếu không thấy tiến độ mới, dữ liệu đầu ra tăng hoặc bộ đếm tải/tách nhạc tăng trong 15 phút, DoRa dừng video đó và chuyển sang video tiếp theo. Với máy chậm hoặc lần đầu tải mô hình lớn, có thể đặt biến môi trường `DORA_IDLE_TIMEOUT` thành số giây dương trước khi mở DoRa. Ví dụ, `1800` tương ứng với 30 phút. Một bước dài không phát tín hiệu tiến độ cũng có thể bị dừng.
+
+Trong lúc chạy, cửa sổ hiển thị phần nhật ký gần nhất và gộp các cập nhật tiến độ liên tiếp để nút **Dừng** vẫn phản hồi. Nếu lịch sử đang được ghi và báo bận, hãy mở lại sau vài giây.
+
+Trước khi trích âm thanh, DoRa kiểm tra giới hạn WAV 32-bit và chỗ trống tối thiểu cho các tệp âm thanh. Phép tính này chưa gồm MP4, tệp tách nhạc tạm và mô hình tải lần đầu. Nếu video vượt giới hạn WAV, hãy kiểm tra thời lượng trong tệp nguồn hoặc chia video thành các phần ngắn hơn.
 
 Khi cần chẩn đoán, mở **Lịch sử** và chọn thư mục của video lỗi. Xem `error.log`, phần cuối `worker.log` và `progress.jsonl`. Nếu bản cài EXE đóng cả cửa sổ, xem `%LOCALAPPDATA%\DoRaStudio\startup.log`. Che URL riêng tư và đường dẫn cá nhân trước khi chia sẻ nhật ký.
 
