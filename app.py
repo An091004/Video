@@ -3,7 +3,8 @@ import os, queue, sqlite3, subprocess, sys, threading, traceback
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tkinter import Tk, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
-from pipeline import Config, Pipeline, Cancelled, DATA, tool
+from pipeline import Config, Cancelled, DATA, tool
+from supervisor import VideoJob
 
 
 @contextmanager
@@ -39,14 +40,16 @@ def run_batch(sources, opts, stop, emit):
             emit(('log', f'--- Video {i + 1}/{len(sources)} ---'))
             pipe = None
             try:
-                pipe = Pipeline(
+                pipe = VideoJob(
                     Config(source=source, **opts),
                     lambda text: emit(('log', text)),
                     lambda percent: emit(('progress', (100 * i + percent) / len(sources))),
                     stop,
+                    lambda text: emit(('status', f'Video {i + 1}/{len(sources)} · {text}')),
                 )
                 dest = pipe.run()
             except Cancelled as exc:
+                emit(('log', str(exc)))
                 save_history(source, 'Đã dừng', pipe.dest if pipe else None, str(exc))
                 break
             except Exception as exc:
@@ -130,7 +133,7 @@ class App(Tk):
         self.worker = threading.Thread(target=run_batch, args=(sources, opts, self.stop, self.events.put), daemon=True)
         self.worker.start()
         self.status.set('Đang xử lý…')
-    def cancel(self): self.stop.set(); self.stopbtn.configure(state='disabled'); self.status.set('Đang dừng ở bước an toàn…')
+    def cancel(self): self.stop.set(); self.stopbtn.configure(state='disabled'); self.status.set('Đang dừng video và các tiến trình con…')
     def poll(self):
         try:
             while True:
@@ -139,7 +142,8 @@ class App(Tk):
                 elif key=='path': self.last=Path(val)
                 elif key=='progress':
                     self.progress.set(val)
-                    if not self.stop.is_set(): self.status.set(f'Đang xử lý… {val:.0f}%')
+                elif key=='status' and not self.stop.is_set():
+                    self.status.set(f'{self.progress.get():.0f}% · {val}')
                 elif key=='done': self.status.set(val); self.append(val); self.startbtn.configure(state='normal'); self.stopbtn.configure(state='disabled')
         except queue.Empty: pass
         self.after(100,self.poll)
@@ -172,7 +176,7 @@ class App(Tk):
                 if p and Path(p).exists(): open_path(Path(p))
         tree.bind('<Double-1>',open_selected); tree.pack(fill='both',expand=True); ttk.Button(win,text='Mở thư mục đã chọn',command=open_selected).pack(pady=5)
     def close(self):
-        if self.worker and self.worker.is_alive(): messagebox.showinfo('Đang xử lý','Bấm Dừng và đợi bước hiện tại kết thúc trước khi đóng.'); return
+        if self.worker and self.worker.is_alive(): messagebox.showinfo('Đang xử lý','Bấm Dừng để kết thúc tiến trình xử lý trước khi đóng.'); return
         self.destroy()
 
 if __name__=='__main__': App().mainloop()

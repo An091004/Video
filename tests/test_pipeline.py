@@ -117,6 +117,51 @@ class ExportSafety(unittest.TestCase):
         self.assertTrue(any('Không dọn được' in message for message in self.events))
 
 
+class PhaseHandoff(unittest.TestCase):
+    def test_new_instances_read_previous_phase_files(self):
+        with tempfile.TemporaryDirectory(prefix='DoRa Việt ') as tmp, \
+                patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+            dest = Path(tmp)
+            video = dest / 'Nguồn.mp4'
+            video.write_bytes(b'fixture')
+            config = Config(str(video), dest, keep_music=False)
+
+            def instance():
+                return Pipeline(config, Mock(), Mock(), Event())
+
+            first = instance()
+            first.probe = Mock(return_value={'streams': [
+                {'codec_type': 'video', 'width': 90, 'height': 160, 'index': 2, 'duration': '1.5'},
+                {'codec_type': 'audio'},
+            ]})
+            first.ff = Mock()
+            first.transcribe = Mock(return_value=[Segment(0.2, 1.0, '你好')])
+            first.run_phase('recognize', dest)
+            self.assertIn('你好', (dest / 'subtitle_zh.srt').read_text(encoding='utf-8-sig'))
+
+            second = instance()
+            def translate(rows):
+                self.assertEqual(rows[0].zh, '你好')
+                rows[0].vi = 'Xin chào'
+            second.translate = translate
+            second.run_phase('translate', dest)
+            self.assertIn('Xin chào', (dest / 'subtitle_vi.srt').read_text(encoding='utf-8-sig'))
+
+            third = instance()
+            third.dub = Mock()
+            def render(*args, cwd=None):
+                Path(args[-1]).write_bytes(b'output fixture')
+            third.ff = Mock(side_effect=render)
+            third.run_phase('render', dest)
+            rows, duration, _ = third.dub.call_args.args
+            self.assertEqual(rows, [Segment(0.2, 1.0, '你好', 'Xin chào')])
+            self.assertEqual(duration, 1.5)
+            self.assertIn('0:2', third.ff.call_args_list[1].args)
+            self.assertTrue((dest / 'video_vi_clean.mp4').exists())
+            self.assertTrue((dest / 'video_vi_sub.mp4').exists())
+            self.assertFalse((dest / '_work').exists())
+
+
 class MarianCache(unittest.TestCase):
     def setUp(self):
         workspace = tempfile.TemporaryDirectory()

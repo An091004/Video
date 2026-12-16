@@ -35,7 +35,7 @@ class JobHistory(unittest.TestCase):
             broken.run.side_effect = RuntimeError('video is unreadable')
             completed = Mock(dest=dest)
             completed.run.return_value = dest
-            with patch('app.Pipeline', side_effect=[broken, completed]) as pipeline, \
+            with patch('app.VideoJob', side_effect=[broken, completed]) as pipeline, \
                  patch('app.record', side_effect=sqlite3.OperationalError('database is locked')) as history:
                 run_batch(['bad.mp4', 'good.mp4'], {'output': dest}, Event(), events.append)
 
@@ -57,7 +57,7 @@ class JobHistory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workspace:
             pipe = Mock(dest=Path(workspace))
             pipe.run.side_effect = cancel
-            with patch('app.Pipeline', return_value=pipe) as pipeline, patch('app.record') as history:
+            with patch('app.VideoJob', return_value=pipe) as pipeline, patch('app.record') as history:
                 run_batch(['first.mp4', 'second.mp4'], {'output': Path(workspace)}, stop, events.append)
             pipeline.assert_called_once()
             history.assert_called_once_with('first.mp4', 'Đã dừng', pipe.dest, 'Đã yêu cầu dừng.')

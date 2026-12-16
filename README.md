@@ -50,7 +50,7 @@ py -3.11 -m venv .venv
 - Dán một hoặc nhiều URL (mỗi dòng một URL) hoặc bấm **Thêm video từ máy**. URL chỉ hoạt động nếu yt-dlp hỗ trợ và nền tảng cho phép; Douyin/Bilibili có thể chặn hoặc yêu cầu đăng nhập. Nếu lỗi, chọn file video đã tải hợp lệ. Không có công cụ vượt DRM hay giới hạn truy cập.
 - Chọn thư mục xuất, mặc định `Videos/DoRaStudio`. Whisper `small` là mặc định; `base` nhanh hơn; `medium` có thể chính xác hơn nhưng nặng.
 - Giữ nhạc nền mặc định, âm lượng 35%; vùng che dưới mặc định 0%. Có thể đặt 10–20% để che vùng phụ đề dính cứng, nhưng sẽ che cả hình. Đây là dải đen cố định, không dùng OCR, không xóa watermark.
-- Bấm **Bắt đầu xử lý**. Tác vụ chạy lần lượt, lỗi một video không ngăn video tiếp theo. Dừng có hiệu lực tại điểm an toàn, có thể phải đợi lúc tải model/suy luận. Tiến trình là ước lượng theo công đoạn, không phải ETA.
+- Bấm **Bắt đầu xử lý**. Tác vụ chạy lần lượt, lỗi một video không ngăn video tiếp theo. Bấm **Dừng** để kết thúc bước hiện tại và hủy các video còn lại. Thanh trạng thái hiển thị tên bước và thời gian đã chạy ở bước đó. Tỷ lệ phần trăm là ước lượng theo công đoạn.
 - **Xem video** mở video thành phẩm bằng trình phát mặc định của Windows. **Lịch sử** xem các tác vụ đã chạy. Mỗi video có thư mục riêng, không ghi đè bản gốc.
 
 ## 5. Luồng xử lý / file đầu ra
@@ -66,11 +66,22 @@ Nguồn → yt-dlp (URL) hoặc file local → FFmpeg WAV → Faster Whisper →
 | background.wav | Nhạc nền đã tách (nếu bật) |
 | audio_mix.wav | Track phối hoàn chỉnh |
 | transcript.json | Mốc thời gian và lời thoại Trung/Việt |
-| process.log | Nhật ký FFmpeg/yt-dlp/Demucs nếu có |
+| process.log | Nhật ký FFmpeg/yt-dlp/Demucs. Khi xử lý dở, xem trong `_work` |
+| progress.jsonl | Tên bước cuối cùng và các mốc tiến độ |
+| worker.log | Thông báo của thư viện và chi tiết sự cố trong các tiến trình xử lý |
+| error.log | Tóm tắt lỗi, bước gặp sự cố và mã thoát nếu tiến trình dừng bất thường |
 
 Video ngang 1920×1080; dọc 1080×1920; vuông 1080×1080. Giữ tỷ lệ hình, pad đen nếu khác tỷ lệ mục tiêu. Không crop mất nội dung. Vùng che tùy chọn áp dụng cả hai bản xuất. Nếu nguồn chất lượng thấp, upscale không phục hồi chi tiết.
 
 Lịch sử tại `%LOCALAPPDATA%\DoRaStudio\history.sqlite3`, cache model tại `%LOCALAPPDATA%\DoRaStudio\models` (trừ khi đã cấu hình HF_HOME/TORCH_HOME). Gỡ ứng dụng không xóa kết quả/cache. `_work` được giữ khi lỗi/dừng để chẩn đoán; khi thành công sẽ tự xóa. Xóa thủ công thư mục lỗi khi không còn cần.
+
+### Khi ứng dụng dừng giữa chừng
+
+DoRa chạy lần lượt ba tiến trình riêng cho nhận dạng, dịch và dựng video để giải phóng bộ nhớ giữa các bước. Nếu một tiến trình thoát bất thường, cửa sổ vẫn mở và hiển thị lỗi của video đó. Lịch sử lưu đường dẫn thư mục kết quả. Phụ đề và video đã xuất xong được giữ lại.
+
+Nếu không thấy tiến độ mới, dữ liệu đầu ra tăng hoặc bộ đếm tải/tách nhạc thay đổi trong 15 phút, DoRa dừng video đó và chuyển sang video tiếp theo. Với máy chậm hoặc lần đầu tải mô hình lớn, có thể đặt biến môi trường `DORA_IDLE_TIMEOUT` thành số giây dương trước khi mở DoRa. Ví dụ, `1800` tương ứng với 30 phút. Một bước dài không phát tín hiệu tiến độ cũng có thể bị dừng.
+
+Khi cần chẩn đoán, mở **Lịch sử** và chọn thư mục của video lỗi. Xem `error.log`, phần cuối `worker.log` và `progress.jsonl`. Nếu bản cài EXE đóng cả cửa sổ, xem `%LOCALAPPDATA%\DoRaStudio\startup.log`. Che URL riêng tư và đường dẫn cá nhân trước khi chia sẻ nhật ký.
 
 ## 6. AI và cấu hình
 

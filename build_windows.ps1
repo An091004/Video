@@ -37,7 +37,7 @@ Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers
 # Record resolved dependencies for debugging/attribution.
 & $Runtime -m pip freeze | Set-Content -Encoding UTF8 "$Stage\dependencies.lock.txt"
 if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }
-Copy-Item "$Root\app.py","$Root\pipeline.py" -Destination "$Stage\app"
+Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py" -Destination "$Stage\app"
 Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md" -Destination $Stage
 Write-Host '[3/5] Bundling FFmpeg (with libass)'
 $FFZip = Join-Path $Cache 'ffmpeg-release-essentials.zip'

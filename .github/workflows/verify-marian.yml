@@ -5,6 +5,8 @@ on:
     paths:
       - app.py
       - pipeline.py
+      - supervisor.py
+      - launcher.py
       - requirements.txt
       - 'tests/**'
       - .github/workflows/verify-marian.yml
